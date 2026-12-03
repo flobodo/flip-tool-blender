@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Armature Flip & Reset",
     "author": "caio",
-    "version": (1, 5, 0),
+    "version": (1, 5, 1),
     "blender": (4, 4, 0),
     "location": "View3D > Barra lateral (N) > Flip Tool",
     "description": "1 clique: gira o 'Armature' 180 no Z global, copia a animação para o 'armature' (Rokoko retarget) e finaliza o loop. Compatível com Blender 4.4 e 5.0",
