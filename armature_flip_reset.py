@@ -1,0 +1,1797 @@
+bl_info = {
+    "name": "Armature Flip & Reset",
+    "author": "caio",
+    "version": (1, 5, 0),
+    "blender": (4, 4, 0),
+    "location": "View3D > Barra lateral (N) > Flip Tool",
+    "description": "1 clique: gira o 'Armature' 180 no Z global, copia a animação para o 'armature' (Rokoko retarget) e finaliza o loop. Compatível com Blender 4.4 e 5.0",
+    "category": "Rigging",
+}
+
+import bpy
+import math
+import mathutils
+
+ARMATURE_NAME = "Armature"          # source (A maiusculo) - o que foi flipado
+TARGET_ARMATURE_NAME = "armature"   # target (a minusculo) - Rokoko retarget
+TARGET_FRAME = 0
+
+# (nome_do_bone, graus) rotacao no LOCAL Z do proprio bone
+ARM_ROTATIONS = [
+    ("LeftUpperArm", -90.0),
+    ("RightUpperArm", 90.0),
+]
+
+# bones do target (armature minusculo) que tem o Z Location abaixado
+FOOT_BONES = ["r.foot ball", "l.foot ball"]
+# quanto descer os keyframes de Z Location no eixo Y (valor) do graph editor
+Z_LOCATION_OFFSET = -0.24
+
+# ---- Aim Space Switching (plugin de terceiro) ----
+AIMSPACE_BONE = "UpperTorso"     # bone selecionado antes do aimspace
+AIMSPACE_DISTANCE = 2.0          # Target Empty Distance
+AIMSPACE_AXIS = 'Y'              # Aim Axis
+AIMSPACE_WORLD_TRANSLATION = False  # Also convert translation to world space
+# id do operator do botao "Aimspace" (ex: "pose.aimspace"). PREENCHER com o
+# valor real (hover no botao Aimspace + Ctrl+C = Copy Python Command).
+AIMSPACE_OP_ID = "animation.aimspace_rot"
+# quanto mover o empty criado no LOCAL Y (aplicado nos 2 keyframes)
+MOVE_EMPTY_LOCAL_Y = 1.5
+# paths das propriedades do painel (ajustar conforme o addon). Deixe None se o
+# operator ja receber as opcoes como argumentos.
+AIMSPACE_DISTANCE_PROP = None    # ex: ("scene", "aimspace_distance")
+AIMSPACE_AXIS_PROP = None
+AIMSPACE_WORLD_PROP = None
+
+
+def _fcurves(obj):
+    """Colecao de fcurves da action ativa do objeto, ou None.
+    Blender <= 4.x: action.fcurves. Blender 5.0+: action.fcurves foi removido,
+    as curvas ficam no channelbag do slot (layers > strips > channelbag)."""
+    ad = obj.animation_data
+    if ad is None or ad.action is None:
+        return None
+    action = ad.action
+    if hasattr(action, "fcurves"):
+        return action.fcurves
+    slot = getattr(ad, "action_slot", None)
+    if slot is None:
+        return None
+    for layer in action.layers:
+        for strip in layer.strips:
+            cb = strip.channelbag(slot)
+            if cb is not None:
+                return cb.fcurves
+    return None
+
+
+def _select_bone(pbone, state):
+    """Seleciona/deseleciona um pose bone. No 5.0 a selecao saiu do Bone e
+    foi pro PoseBone."""
+    if hasattr(pbone, "select"):
+        pbone.select = state
+    else:
+        pbone.bone.select = state
+
+
+def _strip_object_transform_fcurves(obj):
+    """Remove fcurves de transform do PROPRIO objeto (location/rotation/scale),
+    sem tocar nas dos pose bones. Evita que uma fcurve de rotacao no objeto
+    sobrescreva o flip de 180 na reavaliacao da animacao."""
+    fcs = _fcurves(obj)
+    if fcs is None:
+        return
+    obj_paths = {"location", "rotation_euler", "rotation_quaternion",
+                 "rotation_axis_angle", "scale", "delta_rotation_euler",
+                 "delta_location"}
+    doomed = [fc for fc in fcs if fc.data_path in obj_paths]
+    for fc in doomed:
+        fcs.remove(fc)
+
+
+def _rotate_object_180_global_z(obj):
+    """Rotaciona o objeto 180 no Global Z em torno da propria origem (igual R Z 180)."""
+    loc = obj.matrix_world.translation.copy()
+    rot = mathutils.Matrix.Rotation(math.radians(180.0), 4, 'Z')
+    # conjuga pela translacao pra girar em torno da origem do objeto, nao do mundo
+    m = mathutils.Matrix.Translation(loc) @ rot @ mathutils.Matrix.Translation(-loc)
+    obj.matrix_world = m @ obj.matrix_world
+
+
+def _key_bone_rotation(pbone):
+    """Insere keyframe da rotacao do bone conforme o rotation_mode."""
+    if pbone.rotation_mode == 'QUATERNION':
+        pbone.keyframe_insert(data_path="rotation_quaternion", frame=TARGET_FRAME)
+    elif pbone.rotation_mode == 'AXIS_ANGLE':
+        pbone.keyframe_insert(data_path="rotation_axis_angle", frame=TARGET_FRAME)
+    else:
+        pbone.keyframe_insert(data_path="rotation_euler", frame=TARGET_FRAME)
+
+
+def _reset_and_key_pose(obj):
+    """No Pose Mode, zera loc+rot de todos os bones e insere keyframe."""
+    for pbone in obj.pose.bones:
+        pbone.location = (0.0, 0.0, 0.0)
+        pbone.rotation_euler = (0.0, 0.0, 0.0)
+        pbone.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+        pbone.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+
+        pbone.keyframe_insert(data_path="location", frame=TARGET_FRAME)
+        _key_bone_rotation(pbone)
+
+
+def _rotate_bone_local_z_and_key(obj, bone_name, degrees):
+    """Rotaciona o bone no proprio LOCAL Z (igual R Z Z) e re-keyframa a rotacao."""
+    pbone = obj.pose.bones.get(bone_name)
+    if pbone is None:
+        return False
+    rot = mathutils.Matrix.Rotation(math.radians(degrees), 4, 'Z')
+    pbone.matrix_basis = pbone.matrix_basis @ rot
+    _key_bone_rotation(pbone)
+    return True
+
+
+def _rokoko_retarget(context):
+    """Roda o retargeting do addon Rokoko: source=Armature, target=armature,
+    build bone list, Use Pose=Current, retarget animation.
+    Retorna None se OK, ou string de erro."""
+    scene = context.scene
+    if not hasattr(scene, "rsl_retargeting_armature_source"):
+        return "Addon Rokoko não instalado/ativo (rsl_retargeting_* ausente)"
+
+    src = bpy.data.objects.get(ARMATURE_NAME)
+    tgt = bpy.data.objects.get(TARGET_ARMATURE_NAME)
+    if src is None:
+        return "Origem '%s' não encontrada" % ARMATURE_NAME
+    if tgt is None:
+        return "Destino '%s' não encontrado" % TARGET_ARMATURE_NAME
+
+    # source e target
+    scene.rsl_retargeting_armature_source = src
+    scene.rsl_retargeting_armature_target = tgt
+
+    # build bone list
+    bpy.ops.rsl.build_bone_list()
+
+    # Use Pose: Current
+    scene.rsl_retargeting_use_pose = 'CURRENT'
+
+    # retarget animation
+    bpy.ops.rsl.retarget_animation()
+    return None
+
+
+def _offset_target_foot_z(context):
+    """No target 'armature': seleciona r.foot ball + l.foot ball no pose mode e
+    desce os keyframes de Z Location em Z_LOCATION_OFFSET (eixo Y do graph).
+    Retorna None se OK, ou string de erro."""
+    tgt = bpy.data.objects.get(TARGET_ARMATURE_NAME)
+    if tgt is None:
+        return "Destino '%s' não encontrado" % TARGET_ARMATURE_NAME
+
+    # foca no target
+    bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.object.select_all(action='DESELECT')
+    tgt.select_set(True)
+    context.view_layer.objects.active = tgt
+
+    # pose mode + seleciona os 2 foot balls
+    bpy.ops.object.mode_set(mode='POSE')
+    for pb in tgt.pose.bones:
+        _select_bone(pb, False)
+    sel_missing = []
+    for name in FOOT_BONES:
+        pb = tgt.pose.bones.get(name)
+        if pb:
+            _select_bone(pb, True)
+        else:
+            sel_missing.append(name)
+
+    # offset das fcurves de Z Location
+    fcurves = _fcurves(tgt)
+    if fcurves is None:
+        return "Destino sem animação (action)"
+
+    fc_missing = []
+    for name in FOOT_BONES:
+        dp = 'pose.bones["%s"].location' % name
+        fc = fcurves.find(dp, index=2)  # index 2 = Z
+        if fc is None:
+            fc_missing.append(name)
+            continue
+        for kp in fc.keyframe_points:
+            kp.co.y += Z_LOCATION_OFFSET
+            kp.handle_left.y += Z_LOCATION_OFFSET
+            kp.handle_right.y += Z_LOCATION_OFFSET
+        fc.update()
+
+    problems = []
+    if sel_missing:
+        problems.append("bones não achados: " + ", ".join(sel_missing))
+    if fc_missing:
+        problems.append("curva de Location Z não achada: " + ", ".join(fc_missing))
+    return "; ".join(problems) if problems else None
+
+
+LOOP_SRC_FRAME = 3       # frame que sera copiado pro fim (fecha o loop)
+LOOP_PASTE_GAP = 10      # colar 10 frames depois do ultimo frame
+TRIM_FRAMES = {0, 1, 2}  # frames apagados de todos os bones
+
+
+def _loop_and_trim(context):
+    """No target 'armature': copia o frame 3 de todos os bones e cola em
+    (ultimo_frame + 10); limita a timeline de 3 ate esse frame; e apaga os
+    keyframes dos frames 0,1,2 de todos os bones.
+    Retorna None se OK, ou string de erro."""
+    tgt = bpy.data.objects.get(TARGET_ARMATURE_NAME)
+    if tgt is None:
+        return "Destino '%s' não encontrado" % TARGET_ARMATURE_NAME
+    fcurves = _fcurves(tgt)
+    if fcurves is None:
+        return "Destino sem animação (action)"
+    if not len(fcurves):
+        return "Action sem curvas"
+
+    # ultimo frame possivel (maior co.x de todos os keyframes)
+    last_frame = None
+    for fc in fcurves:
+        for kp in fc.keyframe_points:
+            x = kp.co.x
+            if last_frame is None or x > last_frame:
+                last_frame = x
+    if last_frame is None:
+        return "Action sem keyframes"
+    last_frame = int(round(last_frame))
+    paste_frame = last_frame + LOOP_PASTE_GAP
+
+    # copia o valor do frame 3 de cada fcurve e cola no paste_frame
+    for fc in fcurves:
+        val = None
+        for kp in fc.keyframe_points:
+            if int(round(kp.co.x)) == LOOP_SRC_FRAME:
+                val = kp.co.y
+                break
+        if val is None:
+            val = fc.evaluate(LOOP_SRC_FRAME)
+        fc.keyframe_points.insert(paste_frame, val, options={'FAST'})
+        fc.update()
+
+    # apaga keyframes dos frames 0,1,2 de todos os bones
+    # remove por indice em ordem reversa: remover por referencia reindexa o
+    # array e invalida os outros kp (foi o que deixava o frame 1 pra tras)
+    for fc in fcurves:
+        pts = fc.keyframe_points
+        for i in range(len(pts) - 1, -1, -1):
+            if int(round(pts[i].co.x)) in TRIM_FRAMES:
+                pts.remove(pts[i])
+        fc.update()
+
+    # limita a timeline: de 3 ate o frame colado
+    scene = context.scene
+    scene.frame_start = LOOP_SRC_FRAME
+    scene.frame_end = paste_frame
+    scene.frame_current = LOOP_SRC_FRAME
+    return None
+
+
+def _set_all_bezier(context):
+    """Poe todos os keyframes do target em interpolation mode BEZIER.
+    Retorna None se OK, ou string de erro."""
+    tgt = bpy.data.objects.get(TARGET_ARMATURE_NAME)
+    if tgt is None:
+        return "Destino '%s' não encontrado" % TARGET_ARMATURE_NAME
+    fcurves = _fcurves(tgt)
+    if fcurves is None:
+        return "Destino sem animação (action)"
+    for fc in fcurves:
+        for kp in fc.keyframe_points:
+            kp.interpolation = 'BEZIER'
+        fc.update()
+    return None
+
+
+def _key_all_bones_endpoints(context):
+    """Garante keyframe (loc+rot+scale) no primeiro e ultimo frame da timeline
+    (frame_start/frame_end) em TODOS os pose bones do target, mesmo os que nao
+    tinham animacao nenhuma.
+    Retorna None se OK, ou string de erro."""
+    tgt = bpy.data.objects.get(TARGET_ARMATURE_NAME)
+    if tgt is None:
+        return "Destino '%s' não encontrado" % TARGET_ARMATURE_NAME
+
+    scene = context.scene
+    f0 = int(scene.frame_start)
+    f1 = int(scene.frame_end)
+
+    for f in (f0, f1):
+        # frame_set pra keyframe_insert gravar o valor correto naquele frame
+        scene.frame_set(f)
+        for pb in tgt.pose.bones:
+            pb.keyframe_insert(data_path="location", frame=f)
+            if pb.rotation_mode == 'QUATERNION':
+                pb.keyframe_insert(data_path="rotation_quaternion", frame=f)
+            elif pb.rotation_mode == 'AXIS_ANGLE':
+                pb.keyframe_insert(data_path="rotation_axis_angle", frame=f)
+            else:
+                pb.keyframe_insert(data_path="rotation_euler", frame=f)
+            pb.keyframe_insert(data_path="scale", frame=f)
+    return None
+
+
+SMOOTH_FACTOR = 0.5  # 50% Gaussian Smooth
+
+
+def _select_all_target_keys(context):
+    """Deixa so o target ativo/selecionado e seleciona todas as fcurves e
+    keyframes dele. Retorna (tgt, None) ou (None, erro)."""
+    tgt = bpy.data.objects.get(TARGET_ARMATURE_NAME)
+    if tgt is None:
+        return None, "Destino '%s' não encontrado" % TARGET_ARMATURE_NAME
+    fcurves = _fcurves(tgt)
+    if fcurves is None:
+        return None, "Destino sem animação (action)"
+
+    if context.object and context.object.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    bpy.ops.object.select_all(action='DESELECT')
+    tgt.select_set(True)
+    context.view_layer.objects.active = tgt
+
+    # seleciona TODOS os pose bones (senao o filtro "only selected" do graph
+    # editor esconde as fcurves dos bones nao selecionados)
+    for pb in tgt.pose.bones:
+        _select_bone(pb, True)
+
+    for fc in fcurves:
+        fc.select = True
+        fc.hide = False
+        for kp in fc.keyframe_points:
+            kp.select_control_point = True
+            kp.select_left_handle = True
+            kp.select_right_handle = True
+    return tgt, None
+
+
+def _run_in_graph_editor(context, op_callable):
+    """Roda op_callable() com um GRAPH_EDITOR no context (convertendo uma area
+    temporariamente se preciso). Retorna None ou string de erro."""
+    screen = context.screen
+    area = next((a for a in screen.areas if a.type == 'GRAPH_EDITOR'), None)
+    temp_changed = False
+    old_type = None
+    if area is None:
+        area = max(screen.areas, key=lambda a: a.width * a.height)
+        old_type = area.type
+        area.type = 'GRAPH_EDITOR'
+        temp_changed = True
+
+    region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+
+    # desliga o filtro "Only Show Selected" pra pegar as fcurves de TODOS os
+    # bones, nao so os selecionados
+    space = area.spaces.active
+    old_only_sel = None
+    try:
+        old_only_sel = space.dopesheet.show_only_selected
+        space.dopesheet.show_only_selected = False
+    except Exception:
+        old_only_sel = None
+
+    try:
+        with context.temp_override(window=context.window, area=area, region=region):
+            op_callable()
+    except Exception as e:
+        return str(e)
+    finally:
+        if old_only_sel is not None:
+            try:
+                space.dopesheet.show_only_selected = old_only_sel
+            except Exception:
+                pass
+        if temp_changed:
+            area.type = old_type
+    return None
+
+
+def _gaussian_smooth(context):
+    """Seleciona todos os keyframes do target e aplica Smooth (Gaussian) em
+    SMOOTH_FACTOR. Retorna None se OK, ou string de erro."""
+    tgt, err = _select_all_target_keys(context)
+    if err:
+        return err
+    err = _run_in_graph_editor(
+        context, lambda: bpy.ops.graph.gaussian_smooth(factor=SMOOTH_FACTOR))
+    return "Suavização gaussiana falhou: " + err if err else None
+
+
+def _make_cyclic(context):
+    """Seleciona todas as fcurves do target e aplica Make Cyclic (F-Modifier)
+    em todas. Retorna None se OK, ou string de erro."""
+    tgt, err = _select_all_target_keys(context)
+    if err:
+        return err
+    err = _run_in_graph_editor(
+        context, lambda: bpy.ops.graph.extrapolation_type(type='MAKE_CYCLIC'))
+    return "Tornar cíclico falhou: " + err if err else None
+
+
+class ARMFLIP_OT_flip_reset(bpy.types.Operator):
+    bl_idname = "armflip.flip_reset"
+    bl_label = "Flipar e Copiar Animação"
+    bl_description = "Seleciona o 'Armature', gira 180 no Z global, gira os braços, copia a animação para o 'armature' (Rokoko retarget) e finaliza o loop (sem reset Alt+R/Alt+G)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj = bpy.data.objects.get(ARMATURE_NAME)
+        if obj is None:
+            self.report({'ERROR'}, "Objeto 'Armature' não encontrado")
+            return {'CANCELLED'}
+        if obj.type != 'ARMATURE':
+            self.report({'ERROR'}, "'Armature' não é um objeto do tipo ARMATURE")
+            return {'CANCELLED'}
+
+        # desliga o auto-key durante o processo (religa no fim); senao ele cria
+        # fcurve de rotacao no objeto que sobrescreve o flip
+        ts = context.scene.tool_settings
+        ts.use_keyframe_insert_auto = False
+
+        # garante object mode antes de mexer
+        if context.object and context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        # seleciona so o Armature
+        bpy.ops.object.select_all(action='DESELECT')
+        obj.select_set(True)
+        context.view_layer.objects.active = obj
+
+        # frame 0 ANTES do flip (senao a reavaliacao sobrescreve a rotacao)
+        context.scene.frame_set(TARGET_FRAME)
+
+        # remove fcurves de transform do objeto (nao dos bones) pra nao brigar
+        _strip_object_transform_fcurves(obj)
+
+        # rotaciona 180 Global Z
+        _rotate_object_180_global_z(obj)
+
+        # pose mode (sem reset alt+r/alt+g dos bones)
+        bpy.ops.object.mode_set(mode='POSE')
+
+        # rotaciona os bones dos bracos no LOCAL Z e re-keyframa
+        missing = []
+        for bone_name, deg in ARM_ROTATIONS:
+            if not _rotate_bone_local_z_and_key(obj, bone_name, deg):
+                missing.append(bone_name)
+
+        # volta pro object mode antes do Rokoko
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Rokoko retarget: source Armature -> target armature, Current pose
+        rokoko_err = _rokoko_retarget(context)
+
+        # target armature: desce Z Location dos foot balls
+        foot_err = None
+        if not rokoko_err:
+            foot_err = _offset_target_foot_z(context)
+
+        # fecha loop (copia frame 3 -> ultimo+10), trima 0/1/2, limita timeline
+        loop_err = None
+        if not rokoko_err and not foot_err:
+            loop_err = _loop_and_trim(context)
+
+        # garante keyframe no 1o e ultimo frame em TODOS os bones
+        ends_err = None
+        if not rokoko_err and not foot_err and not loop_err:
+            ends_err = _key_all_bones_endpoints(context)
+
+        # todos os keyframes em interpolation BEZIER
+        bezier_err = None
+        if not rokoko_err and not foot_err and not loop_err and not ends_err:
+            bezier_err = _set_all_bezier(context)
+
+        # smooth gaussian 50% em todos os keyframes
+        smooth_err = None
+        if not (rokoko_err or foot_err or loop_err or ends_err or bezier_err):
+            smooth_err = _gaussian_smooth(context)
+
+        # make cyclic (F-Modifier) em todas as fcurves
+        cyclic_err = None
+        if not (rokoko_err or foot_err or loop_err or ends_err or bezier_err or smooth_err):
+            cyclic_err = _make_cyclic(context)
+
+        # liga o Auto Keying
+        if not (rokoko_err or foot_err or loop_err or ends_err or bezier_err or smooth_err or cyclic_err):
+            context.scene.tool_settings.use_keyframe_insert_auto = True
+
+        if missing:
+            self.report({'WARNING'}, "Bones dos braços não encontrados: " + ", ".join(missing))
+        elif rokoko_err:
+            self.report({'WARNING'}, "Flip ok, mas o Rokoko falhou: " + rokoko_err)
+        elif foot_err:
+            self.report({'WARNING'}, "Rokoko ok, mas o ajuste Z dos pés falhou: " + foot_err)
+        elif loop_err:
+            self.report({'WARNING'}, "Pés ok, mas o loop/corte falhou: " + loop_err)
+        elif ends_err:
+            self.report({'WARNING'}, "Loop/corte ok, mas os keyframes das pontas falharam: " + ends_err)
+        elif bezier_err:
+            self.report({'WARNING'}, "Loop/corte ok, mas o Bezier falhou: " + bezier_err)
+        elif smooth_err:
+            self.report({'WARNING'}, "Bezier ok, mas a suavização falhou: " + smooth_err)
+        elif cyclic_err:
+            self.report({'WARNING'}, "Suavização ok, mas o Cíclico falhou: " + cyclic_err)
+        else:
+            self.report({'INFO'}, "Fluxo completo (até Cíclico + Auto Keying ligado)")
+        return {'FINISHED'}
+
+
+class ARMFLIP_OT_delete_source(bpy.types.Operator):
+    bl_idname = "armflip.delete_source"
+    bl_label = "Apagar Armature (origem)"
+    bl_description = "Apaga o objeto 'Armature' (origem) e todos os objetos filhos dele"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj = bpy.data.objects.get(ARMATURE_NAME)
+        if obj is None:
+            self.report({'ERROR'}, "Objeto '%s' não encontrado" % ARMATURE_NAME)
+            return {'CANCELLED'}
+
+        # garante object mode
+        if context.object and context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        # Armature + todos os filhos (recursivo)
+        to_delete = [obj] + list(obj.children_recursive)
+
+        count = 0
+        for o in to_delete:
+            try:
+                bpy.data.objects.remove(o, do_unlink=True)
+                count += 1
+            except Exception:
+                pass
+
+        self.report({'INFO'}, "Apagados %d objetos (Armature + filhos)" % count)
+        return {'FINISHED'}
+
+
+def _resolve_op(op_id):
+    """'pose.aimspace' -> bpy.ops.pose.aimspace, ou None se nao existir."""
+    parts = op_id.split(".")
+    if len(parts) != 2:
+        return None
+    mod = getattr(bpy.ops, parts[0], None)
+    if mod is None:
+        return None
+    return getattr(mod, parts[1], None)
+
+
+def _find_aimspace_ops():
+    """Escaneia bpy.ops procurando operators com 'aim' no nome (pra descobrir
+    o id certo do botao Aimspace)."""
+    hits = []
+    for mod_name in dir(bpy.ops):
+        try:
+            mod = getattr(bpy.ops, mod_name)
+            for op_name in dir(mod):
+                if 'aim' in op_name.lower():
+                    hits.append("%s.%s" % (mod_name, op_name))
+        except Exception:
+            pass
+    return hits
+
+
+def _trim_action_to_ends(obj):
+    """Apaga todos os keyframes do obj menos o primeiro e o ultimo (por fcurve).
+    Retorna None ou string de erro."""
+    fcurves = _fcurves(obj)
+    if fcurves is None:
+        return "objeto '%s' sem animação" % obj.name
+    for fc in fcurves:
+        pts = fc.keyframe_points
+        if len(pts) <= 2:
+            continue
+        xs = [kp.co.x for kp in pts]
+        fmin, fmax = min(xs), max(xs)
+        # remove por indice em ordem reversa (nao invalidar refs)
+        for i in range(len(pts) - 1, -1, -1):
+            x = pts[i].co.x
+            if x != fmin and x != fmax:
+                pts.remove(pts[i])
+        # interpolacao BEZIER nos frames que sobraram
+        for kp in pts:
+            kp.interpolation = 'BEZIER'
+        fc.update()
+    return None
+
+
+def _move_empty_local_y(context, empty, dist):
+    """Move o empty 'dist' no proprio LOCAL Y, aplicando o delta em TODOS os
+    keyframes de location (apos o trim = inicio e fim).
+    Retorna None ou string de erro."""
+    fcurves = _fcurves(empty)
+    if fcurves is None:
+        return "empty '%s' sem animação" % empty.name
+
+    loc_fcs = [fcurves.find("location", index=i) for i in range(3)]
+    if not any(loc_fcs):
+        return "empty '%s' sem curva de location" % empty.name
+
+    # frames que tem key (apos trim, 2)
+    frames = set()
+    for fc in loc_fcs:
+        if fc:
+            for kp in fc.keyframe_points:
+                frames.add(int(round(kp.co.x)))
+
+    scene = context.scene
+    for f in sorted(frames):
+        # avalia a rotacao do empty NAQUELE frame pra pegar o eixo local Y
+        scene.frame_set(f)
+        context.view_layer.update()
+        rot = empty.matrix_basis.to_quaternion().to_matrix()  # sem escala
+        delta = rot @ mathutils.Vector((0.0, dist, 0.0))
+        for i, fc in enumerate(loc_fcs):
+            if not fc:
+                continue
+            for kp in fc.keyframe_points:
+                if int(round(kp.co.x)) == f:
+                    kp.co.y += delta[i]
+                    kp.handle_left.y += delta[i]
+                    kp.handle_right.y += delta[i]
+            fc.update()
+    return None
+
+
+class ARMFLIP_OT_aimspace(bpy.types.Operator):
+    bl_idname = "armflip.aimspace"
+    bl_label = "Mira do Tronco (Aim Space)"
+    bl_description = ("Seleciona o UpperTorso, roda o Aim Space Switching "
+                      "e apara o empty criado deixando só o 1º e o último frame")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        tgt = bpy.data.objects.get(TARGET_ARMATURE_NAME)
+        if tgt is None:
+            self.report({'ERROR'}, "Destino '%s' não encontrado" % TARGET_ARMATURE_NAME)
+            return {'CANCELLED'}
+
+        pb = tgt.pose.bones.get(AIMSPACE_BONE)
+        if pb is None:
+            self.report({'ERROR'}, "Bone '%s' não encontrado" % AIMSPACE_BONE)
+            return {'CANCELLED'}
+
+        # foca no target e seleciona so o UpperTorso no pose mode
+        if context.object and context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.object.select_all(action='DESELECT')
+        tgt.select_set(True)
+        context.view_layer.objects.active = tgt
+        bpy.ops.object.mode_set(mode='POSE')
+        for b in tgt.pose.bones:
+            _select_bone(b, False)
+        _select_bone(pb, True)
+        tgt.data.bones.active = pb.bone
+
+        # seta as props do painel (se configuradas)
+        for prop_cfg, value in (
+            (AIMSPACE_DISTANCE_PROP, AIMSPACE_DISTANCE),
+            (AIMSPACE_AXIS_PROP, AIMSPACE_AXIS),
+            (AIMSPACE_WORLD_PROP, AIMSPACE_WORLD_TRANSLATION),
+        ):
+            if prop_cfg:
+                holder_name, attr = prop_cfg
+                holder = getattr(context, holder_name, None)
+                if holder is not None:
+                    try:
+                        setattr(holder, attr, value)
+                    except Exception:
+                        pass
+
+        # acha o operator do aimspace
+        op = _resolve_op(AIMSPACE_OP_ID)
+        if op is None:
+            cands = _find_aimspace_ops()
+            self.report({'ERROR'},
+                        "Operador '%s' não existe (ative o addon Space Switching). Candidatos: %s"
+                        % (AIMSPACE_OP_ID, ", ".join(cands) or "nenhum"))
+            return {'CANCELLED'}
+
+        # snapshot dos objetos antes, pra descobrir o empty criado depois
+        before = set(o.name for o in bpy.data.objects)
+
+        # roda o aimspace com o default (distancia 1); ajuste fino de posicao
+        # vem depois movendo o empty +1.5 no local Y
+        try:
+            op()
+        except Exception as e:
+            self.report({'ERROR'}, "Aim Space falhou: %s" % e)
+            return {'CANCELLED'}
+
+        # empty(s) novo(s)
+        new_empties = [o for o in bpy.data.objects
+                       if o.name not in before and o.type == 'EMPTY']
+        if not new_empties:
+            self.report({'WARNING'}, "Aim Space rodou, mas nenhum empty novo foi achado")
+            return {'FINISHED'}
+
+        empty = new_empties[0]
+
+        # seleciona o empty e trima os keyframes (so 1o e ultimo)
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.ops.object.select_all(action='DESELECT')
+        empty.select_set(True)
+        context.view_layer.objects.active = empty
+
+        trim_err = _trim_action_to_ends(empty)
+
+        # move o empty +1.5 no local Y (nos 2 keyframes)
+        move_err = None
+        if not trim_err:
+            move_err = _move_empty_local_y(context, empty, MOVE_EMPTY_LOCAL_Y)
+
+        if trim_err:
+            self.report({'WARNING'}, "Empty '%s' criado, mas o corte falhou: %s"
+                        % (empty.name, trim_err))
+        elif move_err:
+            self.report({'WARNING'}, "Empty aparado, mas o movimento falhou: %s" % move_err)
+        else:
+            self.report({'INFO'},
+                        "Aim Space ok + empty '%s' aparado + movido 1.5 no Y local"
+                        % empty.name)
+        return {'FINISHED'}
+
+
+# =====================================================================
+# Validacao de danca (emote UGC do Roblox)
+# ---------------------------------------------------------------------
+# Replica as checagens do pacote UGCValidation que vem com o Roblox Studio
+# (validationFolders/CurveAnim*):
+#   CurveAnimBoundsValid     altura minima e distancia maxima do HumanoidRootPart
+#   CurveAnimSpeedBounded    velocidade de cada parte, amostrada a 30 Hz
+#   CurveAnimPositionBounded so o LowerTorso pode transladar (resto: 0.3 stud)
+#   CurveAnimRotationBounded velocidade de rotacao (desligada por padrao la)
+#   CurveAnimLengthBounded   duracao maxima
+# Os limites sao flags do servidor da Roblox e podem mudar: por isso todos
+# sao ajustaveis no painel.
+# =====================================================================
+R15_PARENT = {
+    "LowerTorso": "HumanoidRootPart",
+    "UpperTorso": "LowerTorso",
+    "Head": "UpperTorso",
+    "LeftUpperArm": "UpperTorso",
+    "LeftLowerArm": "LeftUpperArm",
+    "LeftHand": "LeftLowerArm",
+    "RightUpperArm": "UpperTorso",
+    "RightLowerArm": "RightUpperArm",
+    "RightHand": "RightLowerArm",
+    "LeftUpperLeg": "LowerTorso",
+    "LeftLowerLeg": "LeftUpperLeg",
+    "LeftFoot": "LeftLowerLeg",
+    "RightUpperLeg": "LowerTorso",
+    "RightLowerLeg": "RightUpperLeg",
+    "RightFoot": "RightLowerLeg",
+}
+ROOT_BONE = "HumanoidRootPart"
+VALIDATION_HZ = 30.0   # taxa fixa em que a Roblox amostra a animacao
+
+
+def _validation_target(context):
+    """Armature a validar: o ativo (se for armature), senao o 'armature'."""
+    ob = context.object
+    if ob is not None and ob.type == 'ARMATURE':
+        return ob
+    ob = bpy.data.objects.get(TARGET_ARMATURE_NAME)
+    if ob is not None and ob.type == 'ARMATURE':
+        return ob
+    return None
+
+
+def _validation_range(scene, obj, use_action_range):
+    ad = obj.animation_data
+    if use_action_range and ad and ad.action:
+        a, b = ad.action.frame_range
+        return float(a), float(b)
+    return float(scene.frame_start), float(scene.frame_end)
+
+
+def _sample_pose(obj, parts, root_rest, scale):
+    """Para o frame ja avaliado devolve {parte: (centro, rotacao, sep)} com
+    tudo medido como a Roblox mede: HumanoidRootPart parado na origem.
+    centro  = meio do bone (centro da parte), em studs, relativo ao root
+    rotacao = quaternion da parte no espaco do root
+    sep     = quanto a junta se afastou do pai R15 em relacao ao repouso"""
+    pbs = obj.pose.bones
+    root_pb = pbs.get(ROOT_BONE)
+    if root_pb is not None:
+        # desfaz o movimento do root: leva a pose pro espaco em que ele esta
+        # exatamente na posicao de repouso
+        fix = root_rest @ root_pb.matrix.inverted()
+    else:
+        fix = mathutils.Matrix.Identity(4)
+    origin = root_rest.translation
+
+    out = {}
+    for name in parts:
+        pb = pbs[name]
+        center = fix @ ((pb.head + pb.tail) * 0.5)
+        rot = (fix @ pb.matrix).to_quaternion()
+
+        sep = 0.0
+        parent = pbs.get(R15_PARENT[name])
+        if parent is not None:
+            now = (parent.matrix.inverted() @ pb.matrix).translation
+            rest = (parent.bone.matrix_local.inverted() @ pb.bone.matrix_local).translation
+            sep = (now - rest).length * scale
+        out[name] = ((center - origin) * scale, rot, sep)
+    return out
+
+
+def _run_validation(context, obj, st):
+    """Varre a animacao a 30 Hz. Devolve lista de dicts (um por checagem) ou
+    string de erro."""
+    scene = context.scene
+    parts = [n for n in R15_PARENT if n in obj.pose.bones]
+    if not parts:
+        return "Nenhum bone R15 (LowerTorso, UpperTorso, Head...) em '%s'" % obj.name
+
+    fps = scene.render.fps / scene.render.fps_base
+    start, end = _validation_range(scene, obj, st.use_action_range)
+    if end <= start:
+        return "Intervalo de frames vazio"
+    duration = (end - start) / fps
+
+    ws = obj.matrix_world.to_scale()
+    scale = (abs(ws.x) + abs(ws.y) + abs(ws.z)) / 3.0 * st.studs_per_unit
+
+    root_bone = obj.data.bones.get(ROOT_BONE)
+    if root_bone is not None:
+        root_rest = root_bone.matrix_local.copy()
+    else:
+        # sem bone de root: assume o root 3 studs acima da origem do armature
+        root_rest = mathutils.Matrix.Translation((0.0, 0.0, 3.0 / scale))
+
+    # frames de amostra: 30 Hz + o ultimo frame (igual ao validador)
+    step = fps / VALIDATION_HZ
+    frames = []
+    f = start
+    while f <= end + 1e-6:
+        frames.append(f)
+        f += step
+    if abs(frames[-1] - end) > 1e-4:
+        frames.append(end)
+
+    # pior caso de cada checagem: [valor, frame, parte, n_violacoes]
+    low = [None, 0.0, "", 0]
+    far = [0.0, 0.0, "", 0]
+    spd = [0.0, 0.0, "", 0]
+    sep = [0.0, 0.0, "", 0]
+    rsp = [0.0, 0.0, "", 0]
+    bad_bones = set()
+
+    max_step = st.max_speed / VALIDATION_HZ          # studs por amostra
+    max_rot_step = st.max_rot_speed / VALIDATION_HZ  # graus por amostra
+
+    saved_frame = scene.frame_current
+    saved_sub = scene.frame_subframe
+    prev = None
+    try:
+        for i, fr in enumerate(frames):
+            whole = int(math.floor(fr))
+            scene.frame_set(whole, subframe=fr - whole)
+            cur = _sample_pose(obj, parts, root_rest, scale)
+            # a ultima amostra pode ficar a menos de 1/30 s da anterior
+            dt_ratio = 1.0
+            if prev is not None:
+                dt_ratio = max((fr - frames[i - 1]) / step, 1e-6)
+
+            for name in parts:
+                pos, rot, s = cur[name]
+
+                h = pos.z
+                if low[0] is None or h < low[0]:
+                    low[0], low[1], low[2] = h, fr, name
+                if h < st.min_height:
+                    low[3] += 1
+                    bad_bones.add(name)
+
+                d = pos.length
+                if d > far[0]:
+                    far[0], far[1], far[2] = d, fr, name
+                if d > st.max_distance:
+                    far[3] += 1
+                    bad_bones.add(name)
+
+                if name != "LowerTorso":
+                    if s > sep[0]:
+                        sep[0], sep[1], sep[2] = s, fr, name
+                    if s > st.max_separation:
+                        sep[3] += 1
+                        bad_bones.add(name)
+
+                if prev is not None:
+                    ppos, prot, _ps = prev[name]
+                    v = (pos - ppos).length / dt_ratio      # studs por 1/30 s
+                    if v > spd[0]:
+                        spd[0], spd[1], spd[2] = v, fr, name
+                    if v > max_step:
+                        spd[3] += 1
+                        bad_bones.add(name)
+
+                    a = math.degrees(rot.rotation_difference(prot).angle)
+                    if a > 180.0:
+                        a = 360.0 - a
+                    a /= dt_ratio
+                    if a > rsp[0]:
+                        rsp[0], rsp[1], rsp[2] = a, fr, name
+                    if st.check_rot_speed and a > max_rot_step:
+                        rsp[3] += 1
+                        bad_bones.add(name)
+            prev = cur
+    finally:
+        scene.frame_set(int(saved_frame), subframe=saved_sub)
+
+    rows = []
+
+    def add(label, text, ok, frame, bone, count, skipped=False):
+        rows.append({"label": label, "text": text, "ok": ok, "frame": int(round(frame)),
+                     "bone": bone, "count": count, "skipped": skipped})
+
+    add("Duração", "%.2f s  (máx %.1f)" % (duration, st.max_length),
+        duration <= st.max_length, end, "", 0 if duration <= st.max_length else 1)
+    add("Velocidade", "%.1f studs/s  (máx %.1f)" % (spd[0] * VALIDATION_HZ, st.max_speed),
+        spd[3] == 0, spd[1], spd[2], spd[3])
+    add("Distância do root", "%.2f studs  (máx %.1f)" % (far[0], st.max_distance),
+        far[3] == 0, far[1], far[2], far[3])
+    add("Altura mínima", "%.2f studs  (mín %.2f)" % (low[0] or 0.0, st.min_height),
+        low[3] == 0, low[1], low[2], low[3])
+    add("Separação da junta", "%.2f studs  (máx %.2f)" % (sep[0], st.max_separation),
+        sep[3] == 0, sep[1], sep[2], sep[3])
+    add("Giro", "%.0f °/s  (máx %.0f)" % (rsp[0] * VALIDATION_HZ, st.max_rot_speed),
+        rsp[3] == 0, rsp[1], rsp[2], rsp[3], skipped=not st.check_rot_speed)
+
+    return {"rows": rows, "bones": sorted(bad_bones), "samples": len(frames),
+            "start": start, "end": end, "parts": len(parts),
+            "has_root": root_bone is not None}
+
+
+class ARMFLIP_ValRow(bpy.types.PropertyGroup):
+    label: bpy.props.StringProperty()
+    text: bpy.props.StringProperty()
+    ok: bpy.props.BoolProperty()
+    skipped: bpy.props.BoolProperty()
+    frame: bpy.props.IntProperty()
+    bone: bpy.props.StringProperty()
+    count: bpy.props.IntProperty()
+
+
+class ARMFLIP_ValSettings(bpy.types.PropertyGroup):
+    studs_per_unit: bpy.props.FloatProperty(
+        name="Studs por unidade",
+        description="Quantos studs do Roblox vale 1 unidade do Blender neste rig (rig padrão R15 = 1)",
+        default=1.0, min=0.0001, soft_max=100.0)
+    max_speed: bpy.props.FloatProperty(
+        name="Velocidade máx (studs/s)",
+        description="Velocidade máxima de cada parte em relação ao HumanoidRootPart. "
+                    "30 = 1 stud por frame a 30 fps (o que o servidor da Roblox já acusou). "
+                    "O validador do Studio vem com 45 (1.5 stud por frame)",
+        default=30.0, min=0.1, soft_max=120.0)
+    max_distance: bpy.props.FloatProperty(
+        name="Distância máx do root",
+        description="Distância máxima do centro de cada parte até o HumanoidRootPart, em studs",
+        default=25.0, min=0.1, soft_max=100.0)
+    min_height: bpy.props.FloatProperty(
+        name="Altura mínima",
+        description="Altura mais baixa que o centro de uma parte pode ficar em relação ao "
+                    "HumanoidRootPart, em studs (o chão fica em -3.0)",
+        default=-3.1, soft_min=-10.0, max=0.0)
+    max_separation: bpy.props.FloatProperty(
+        name="Separação máx da junta",
+        description="Quanto a junta de uma parte pode se afastar do pai, em studs. "
+                    "Só o LowerTorso pode mudar de posição; o resto só gira",
+        default=0.3, min=0.0, soft_max=5.0)
+    max_length: bpy.props.FloatProperty(
+        name="Duração máx (s)",
+        description="Duração máxima do emote em segundos",
+        default=10.0, min=0.1, soft_max=60.0)
+    check_rot_speed: bpy.props.BoolProperty(
+        name="Checar velocidade de giro",
+        description="Também reprova partes girando rápido demais (a Roblox ainda deixa esta checagem desligada)",
+        default=False)
+    max_rot_speed: bpy.props.FloatProperty(
+        name="Giro máx (°/s)",
+        description="Velocidade máxima de rotação de cada parte, em graus por segundo",
+        default=1750.0, min=1.0, soft_max=5000.0)
+    use_timeline: bpy.props.BoolProperty(
+        name="Usar intervalo da timeline",
+        description="Ligado: valida do início ao fim da timeline. Desligado: usa o intervalo da action",
+        default=True)
+    show_limits: bpy.props.BoolProperty(name="Limites", default=False)
+    summary: bpy.props.StringProperty(default="")
+    passed: bpy.props.BoolProperty(default=False)
+    target: bpy.props.StringProperty(default="")
+
+
+class ARMFLIP_OT_validate(bpy.types.Operator):
+    bl_idname = "armflip.validate"
+    bl_label = "Validar Dança (Roblox)"
+    bl_description = ("Confere a animação com as regras de emote UGC do Roblox: velocidade de cada "
+                      "parte, distância e altura em relação ao HumanoidRootPart, separação das "
+                      "juntas e duração")
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return _validation_target(context) is not None
+
+    def execute(self, context):
+        scene = context.scene
+        st = scene.armflip_val
+        obj = _validation_target(context)
+
+        # o painel mostra "usar timeline"; o scan quer saber se usa a action
+        class _S:
+            pass
+        cfg = _S()
+        for k in ("studs_per_unit", "max_speed", "max_distance", "min_height",
+                  "max_separation", "max_length", "check_rot_speed", "max_rot_speed"):
+            setattr(cfg, k, getattr(st, k))
+        cfg.use_action_range = not st.use_timeline
+
+        res = _run_validation(context, obj, cfg)
+        scene.armflip_val_rows.clear()
+        st.target = obj.name
+        if isinstance(res, str):
+            st.summary = res
+            st.passed = False
+            self.report({'ERROR'}, res)
+            return {'CANCELLED'}
+
+        failed = 0
+        for r in res["rows"]:
+            it = scene.armflip_val_rows.add()
+            it.label, it.text, it.ok = r["label"], r["text"], r["ok"]
+            it.frame, it.bone, it.count, it.skipped = r["frame"], r["bone"], r["count"], r["skipped"]
+            if not r["ok"] and not r["skipped"]:
+                failed += 1
+
+        st.passed = failed == 0
+        rng = "frames %d-%d, %d amostras" % (round(res["start"]), round(res["end"]), res["samples"])
+        if failed:
+            st.summary = "%d checagem(ns) reprovada(s)  [%s]" % (failed, rng)
+            self.report({'WARNING'}, "Dança reprovada: %d checagem(ns). Partes: %s"
+                        % (failed, ", ".join(res["bones"]) or "-"))
+        else:
+            st.summary = "Passou em tudo  [%s]" % rng
+            self.report({'INFO'}, "Dança válida para o Roblox (%s)" % rng)
+        if not res["has_root"]:
+            self.report({'WARNING'}, "Sem bone 'HumanoidRootPart': medi a partir de 3 studs acima da origem")
+
+        for w in context.window_manager.windows:
+            for a in w.screen.areas:
+                if a.type == 'VIEW_3D':
+                    a.tag_redraw()
+        return {'FINISHED'}
+
+
+class ARMFLIP_OT_val_goto(bpy.types.Operator):
+    bl_idname = "armflip.val_goto"
+    bl_label = "Ir para o pior frame"
+    bl_description = "Vai para o frame onde esta checagem teve o pior valor e seleciona o bone"
+
+    index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        scene = context.scene
+        rows = scene.armflip_val_rows
+        if not (0 <= self.index < len(rows)):
+            return {'CANCELLED'}
+        row = rows[self.index]
+        scene.frame_set(row.frame)
+        obj = bpy.data.objects.get(scene.armflip_val.target)
+        if obj is not None and obj.type == 'ARMATURE' and row.bone:
+            pb = obj.pose.bones.get(row.bone)
+            if pb is not None:
+                for b in obj.pose.bones:
+                    _select_bone(b, False)
+                _select_bone(pb, True)
+                obj.data.bones.active = pb.bone
+        return {'FINISHED'}
+
+
+def _draw_validation(layout, context):
+    scene = context.scene
+    st = scene.armflip_val
+    box = layout.box()
+    box.label(text="Validação Roblox (emote UGC)", icon='CHECKMARK')
+
+    obj = _validation_target(context)
+    if obj is None:
+        box.label(text="Selecione um armature", icon='ERROR')
+    else:
+        box.label(text=obj.name, icon='ARMATURE_DATA')
+
+    row = box.row()
+    row.scale_y = 1.4
+    row.operator(ARMFLIP_OT_validate.bl_idname, icon='PLAY')
+
+    head = box.row()
+    head.prop(st, "show_limits", icon='TRIA_DOWN' if st.show_limits else 'TRIA_RIGHT',
+              emboss=False)
+    if st.show_limits:
+        col = box.column(align=True)
+        col.prop(st, "max_speed")
+        col.prop(st, "max_distance")
+        col.prop(st, "min_height")
+        col.prop(st, "max_separation")
+        col.prop(st, "max_length")
+        col.prop(st, "studs_per_unit")
+        col.prop(st, "use_timeline")
+        col.prop(st, "check_rot_speed")
+        sub = col.row()
+        sub.enabled = st.check_rot_speed
+        sub.prop(st, "max_rot_speed")
+
+    if not st.summary:
+        return
+    res = box.column(align=True)
+    top = res.row()
+    top.alert = not st.passed
+    top.label(text=st.summary, icon='CHECKMARK' if st.passed else 'ERROR')
+    for i, r in enumerate(scene.armflip_val_rows):
+        line = res.row(align=True)
+        if r.skipped:
+            icon = 'RADIOBUT_OFF'
+        else:
+            icon = 'CHECKMARK' if r.ok else 'CANCEL'
+            line.alert = not r.ok
+        txt = "%s: %s" % (r.label, r.text)
+        if r.bone:
+            txt += "  ·  %s" % r.bone
+        if r.count and not r.skipped and r.label != "Duração":
+            txt += "  ·  x%d" % r.count
+        line.label(text=txt, icon=icon)
+        if r.bone:
+            op = line.operator(ARMFLIP_OT_val_goto.bl_idname, text="", icon='VIEWZOOM')
+            op.index = i
+
+
+# =====================================================================
+# Cotovelo so no X (dobradica)
+# ---------------------------------------------------------------------
+# Animacao retargetada costuma vir com o antebraco girando em X, Y e Z.
+# Aqui o antebraco passa a girar SO no X local (o eixo vermelho), sem
+# mudar a pose: o que sobrava de giro vira torcao do braco de cima (em
+# volta do proprio comprimento) e rotacao da mao.
+# =====================================================================
+ELBOW_SIDES = ("Left", "Right")
+# quando o pulso original fica fora do alcance do braco, a junta do ombro pode
+# ceder ate isto (studs) na direcao do pulso. Fica abaixo do limite de 0.3 da
+# Roblox para separacao de junta.
+ELBOW_SHOULDER_SLACK = 0.2
+
+
+def _bone_key_frames(fcurves, bone_name):
+    """Frames (float) em que o bone tem keyframe de rotacao."""
+    prefix = 'pose.bones["%s"].rotation' % bone_name
+    frames = set()
+    for fc in fcurves:
+        if fc.data_path.startswith(prefix):
+            for kp in fc.keyframe_points:
+                frames.add(round(kp.co.x, 4))
+    return sorted(frames)
+
+
+def _find_elbow_chain(obj, fcurves, side):
+    """(upper, lower, hand) pose bones do lado, ou None. O 'lower' e o bone
+    de antebraco que realmente tem a animacao (ex: LeftLowerArm.001)."""
+    base = side + "LowerArm"
+    cands = [pb for pb in obj.pose.bones
+             if pb.name == base or pb.name.startswith(base + ".")]
+    best, best_n = None, 1   # precisa de 2+ frames keyados
+    for pb in cands:
+        n = len(_bone_key_frames(fcurves, pb.name))
+        if n > best_n:
+            best, best_n = pb, n
+    if best is None or best.parent is None:
+        return None
+    hand = None
+    for ch in best.children:
+        if ch.name.startswith(side + "Hand"):
+            # prefere o controle (.001) ao bone de deform
+            if hand is None or "." in ch.name:
+                hand = ch
+    return best.parent, best, hand
+
+
+def _rotation_locked(pb):
+    """Bone com a rotacao toda travada (ex: bone de configuracao do rig que
+    so guarda propriedades tipo 'IK ON/OFF'): nunca deve receber keyframe."""
+    return all(pb.lock_rotation)
+
+
+def _arm_driver_bone(upper):
+    """Bone que de fato gira o braco. Se o pai do antebraco tem a rotacao
+    travada (bone de configuracao), sobe ate o primeiro pai com rotacao livre
+    (ex: RightShoulder). Devolve None se nao achar nenhum."""
+    pb = upper
+    while pb is not None and _rotation_locked(pb):
+        pb = pb.parent
+    return pb
+
+
+def _set_bone_rotation(pb, quat, frame):
+    """Aplica 'quat' no bone respeitando o rotation_mode e insere keyframe."""
+    if pb.rotation_mode == 'QUATERNION':
+        pb.rotation_quaternion = quat
+        pb.keyframe_insert("rotation_quaternion", frame=frame)
+    elif pb.rotation_mode == 'AXIS_ANGLE':
+        axis, angle = quat.to_axis_angle()
+        pb.rotation_axis_angle = (angle, axis.x, axis.y, axis.z)
+        pb.keyframe_insert("rotation_axis_angle", frame=frame)
+    else:
+        pb.rotation_euler = quat.to_euler(pb.rotation_mode)
+        pb.keyframe_insert("rotation_euler", frame=frame)
+
+
+def _reset_hand_rotation(fcurves, lower, side, first, last):
+    """Poe a mao (e os bones de mao abaixo do antebraco) na pose padrao:
+    apaga as curvas de rotacao e deixa rotacao zero keyada no primeiro e no
+    ultimo frame. Devolve os nomes dos bones resetados."""
+    names = []
+    todo = [ch for ch in lower.children if ch.name.startswith(side + "Hand")]
+    while todo:
+        pb = todo.pop()
+        names.append(pb.name)
+        todo.extend(ch for ch in pb.children if ch.name.startswith(side + "Hand"))
+
+        prefix = 'pose.bones["%s"].rotation' % pb.name
+        for fc in [fc for fc in fcurves if fc.data_path.startswith(prefix)]:
+            fcurves.remove(fc)
+        ident = mathutils.Quaternion((1.0, 0.0, 0.0, 0.0))
+        for fr in (first, last):
+            _set_bone_rotation(pb, ident, fr)
+    return names
+
+
+def _rot_x_vec(v, theta):
+    """Gira o vetor v em volta do X por theta."""
+    c, sn = math.cos(theta), math.sin(theta)
+    return mathutils.Vector((v.x, v.y * c - v.z * sn, v.y * sn + v.z * c))
+
+
+def _lock_elbows_x(context, obj, hand_mode='REST'):
+    """Deixa os antebracos girando so no X local, mantendo o pulso e a mao
+    onde estavam. Funciona como um IK de 2 ossos:
+      - o braco de cima gira em volta da junta do ombro do R15 (sem transladar
+        em relacao ao UpperTorso, que e o que a Roblox exige);
+      - o cotovelo dobra so no X o quanto precisa pra alcancar o pulso;
+      - a sobra de liberdade (giro em volta da linha ombro-pulso) e usada pra
+        deixar o cotovelo o mais perto possivel de onde estava.
+    Devolve dict de resultado ou string de erro."""
+    fcurves = _fcurves(obj)
+    if fcurves is None:
+        return "'%s' sem animação (action)" % obj.name
+
+    chains = []
+    for side in ELBOW_SIDES:
+        ch = _find_elbow_chain(obj, fcurves, side)
+        if ch is not None:
+            chains.append((side,) + ch)
+    if not chains:
+        return "Nenhum LowerArm com animação em '%s'" % obj.name
+
+    scene = context.scene
+    saved_frame, saved_sub = scene.frame_current, scene.frame_subframe
+    report = []
+    torso = obj.pose.bones.get("UpperTorso")
+
+    try:
+        for side, upper, lower, hand in chains:
+            frames = _bone_key_frames(fcurves, lower.name)
+            # quem recebe os keyframes do braco: o proprio 'upper' ou, se ele
+            # for um bone de configuracao travado, o primeiro pai livre
+            driver = _arm_driver_bone(upper)
+            if driver is None:
+                report.append("%s: braço de cima '%s' tem rotação travada e nenhum pai livre; pulei"
+                              % (lower.name, upper.name))
+                continue
+            u_rest = upper.bone.matrix_local
+            l_rest = lower.bone.matrix_local
+
+            # junta do ombro do R15 = cabeca do bone de deform "<Lado>UpperArm"
+            joint = obj.pose.bones.get(side + "UpperArm")
+            if joint is None or joint == upper:
+                s_rest = u_rest.translation.copy()
+            else:
+                s_rest = joint.bone.matrix_local.translation.copy()
+
+            # quadro do braco: orientacao do bone de cima, origem na junta
+            f_rest = u_rest.copy()
+            f_rest.translation = s_rest
+            f_to_u = f_rest.inverted() @ u_rest
+            e_loc = f_rest.inverted() @ l_rest.translation      # cotovelo no quadro do braco
+            c = (u_rest.to_3x3().inverted() @ l_rest.to_3x3())
+            c.normalize()
+            if hand is not None:
+                w_loc = l_rest.inverted() @ hand.bone.matrix_local.translation
+            else:
+                w_loc = mathutils.Vector((0.0, lower.bone.length, 0.0))
+            m = c.transposed() @ e_loc
+            ka = m.y * w_loc.y + m.z * w_loc.z
+            kb = m.z * w_loc.y - m.y * w_loc.z
+            khyp = math.hypot(ka, kb)
+            theta0 = math.atan2(kb, ka)
+            kconst = e_loc.length_squared + w_loc.length_squared + 2.0 * m.x * w_loc.x
+
+            parent = upper.parent
+            p_rest_inv_u = (parent.bone.matrix_local.inverted() @ u_rest) if parent else u_rest.copy()
+            torso_to_s = None
+            if torso is not None:
+                torso_to_s = torso.bone.matrix_local.inverted() @ s_rest
+
+            # 1) le a pose original em todos os frames
+            samples = []
+            for fr in frames:
+                whole = int(math.floor(fr))
+                scene.frame_set(whole, subframe=fr - whole)
+                lm = lower.matrix.copy()
+                if hand is not None:
+                    hm = hand.matrix.copy()
+                    wrist = hm.translation.copy()
+                else:
+                    hm = None
+                    wrist = lm @ w_loc
+                if torso_to_s is not None:
+                    s_now = torso.matrix @ torso_to_s
+                elif joint is not None:
+                    s_now = joint.matrix.translation.copy()
+                else:
+                    s_now = upper.matrix.translation.copy()
+                q = lower.matrix_basis.to_quaternion()
+                bend = 2.0 * math.atan2(q.x, q.w)
+                if bend > math.pi:
+                    bend -= 2.0 * math.pi
+                elif bend < -math.pi:
+                    bend += 2.0 * math.pi
+                samples.append({
+                    "frame": fr, "s": s_now, "wrist": wrist, "elbow": lm.translation.copy(),
+                    "urot": upper.matrix.to_3x3().normalized(), "hm": hm, "bend": bend,
+                    "pm": parent.matrix.copy() if parent else mathutils.Matrix.Identity(4),
+                    "off": math.degrees(2.0 * math.atan2(math.hypot(q.y, q.z),
+                                                         math.hypot(q.w, q.x))),
+                })
+
+            # 2) dobra do cotovelo (so X) que alcanca o pulso. Duas solucoes
+            #    (dobrar pra um lado ou pro outro): fica a mais parecida com a
+            #    animacao original, a mesma em todos os frames
+            # alcance minimo e maximo do pulso a partir da junta
+            reach_max = math.sqrt(max(kconst + 2.0 * khyp, 0.0))
+            reach_min = math.sqrt(max(kconst - 2.0 * khyp, 0.0))
+            alphas = []
+            for sm in samples:
+                to_wrist = sm["wrist"] - sm["s"]
+                dist = to_wrist.length
+                # fora do alcance: a junta cede um pouco em direcao ao pulso
+                # (ou pra longe dele, se o pulso esta perto demais)
+                if dist > reach_max and dist > 1e-8:
+                    sm["s"] = sm["s"] + to_wrist / dist * min(dist - reach_max, ELBOW_SHOULDER_SLACK)
+                elif dist < reach_min and dist > 1e-8:
+                    sm["s"] = sm["s"] - to_wrist / dist * min(reach_min - dist, ELBOW_SHOULDER_SLACK)
+                dist2 = (sm["wrist"] - sm["s"]).length_squared
+                k = (dist2 - kconst) / 2.0
+                r = k / khyp if khyp > 1e-8 else 1.0
+                sm["reach"] = abs(r) <= 1.0 + 1e-6
+                alphas.append(math.acos(max(-1.0, min(1.0, r))))
+
+            def cost(sign):
+                tot = 0.0
+                for sm, al in zip(samples, alphas):
+                    dlt = (theta0 + sign * al - sm["bend"] + math.pi) % (2.0 * math.pi) - math.pi
+                    tot += abs(dlt)
+                return tot
+            sign = 1.0 if cost(1.0) <= cost(-1.0) else -1.0
+
+            prev_uq = None
+            prev_hq = None
+            max_off = 0.0
+            max_elbow = 0.0
+            max_wrist = 0.0
+            unreachable = 0
+            for sm, al in zip(samples, alphas):
+                fr = sm["frame"]
+                theta = theta0 + sign * al
+                wf = e_loc + c @ _rot_x_vec(w_loc, theta)       # pulso no quadro do braco
+                target = sm["wrist"] - sm["s"]
+
+                # a) parte da orientacao original e alinha o pulso com o alvo
+                rot = sm["urot"].copy()
+                cur = rot @ wf
+                if cur.length > 1e-8 and target.length > 1e-8:
+                    rot = cur.rotation_difference(target).to_matrix() @ rot
+                    # b) gira em volta da linha ombro-pulso pra aproximar o cotovelo
+                    axis = target.normalized()
+                    e_new = rot @ e_loc
+                    e_old = sm["elbow"] - sm["s"]
+                    pa = e_new - axis * e_new.dot(axis)
+                    pb_ = e_old - axis * e_old.dot(axis)
+                    if pa.length > 1e-5 and pb_.length > 1e-5:
+                        psi = math.atan2(axis.dot(pa.cross(pb_)), pa.dot(pb_))
+                        rot = mathutils.Matrix.Rotation(psi, 3, axis) @ rot
+
+                f_pose = rot.to_4x4()
+                f_pose.translation = sm["s"]
+                u_pose = f_pose @ f_to_u
+
+                # volta pro frame pra que os pais estejam avaliados; setar
+                # pb.matrix deixa o Blender converter a pose pros canais do
+                # bone respeitando heranca, constraints do pai etc.
+                whole = int(math.floor(fr))
+                scene.frame_set(whole, subframe=fr - whole)
+
+                if driver is upper:
+                    d_pose = u_pose
+                else:
+                    # o bone travado fica como esta; gira o pai livre de modo
+                    # que o braco de cima chegue em u_pose
+                    offset = driver.matrix.inverted() @ upper.matrix
+                    d_pose = u_pose @ offset.inverted()
+                keep_scale = driver.scale.copy()
+                keep_loc = driver.location.copy()
+                driver.matrix = d_pose
+                driver.scale = keep_scale
+                uq = driver.matrix_basis.to_quaternion()
+                if prev_uq is not None and uq.dot(prev_uq) < 0.0:
+                    uq.negate()
+                prev_uq = uq.copy()
+                _set_bone_rotation(driver, uq, fr)
+                if driver.bone.use_connect:
+                    driver.location = (0.0, 0.0, 0.0)
+                elif all(driver.lock_location):
+                    driver.location = keep_loc
+                else:
+                    driver.keyframe_insert("location", frame=fr)
+
+                bend_m = mathutils.Matrix.Rotation(theta, 4, 'X')
+                _set_bone_rotation(lower, bend_m.to_quaternion(), fr)
+                context.view_layer.update()
+                l_pose = lower.matrix.copy()
+
+                if hand_mode == 'KEEP' and hand is not None:
+                    keep_loc = hand.location.copy()
+                    keep_scale = hand.scale.copy()
+                    hand.matrix = sm["hm"]
+                    hand.location = keep_loc
+                    hand.scale = keep_scale
+                    hq = hand.matrix_basis.to_quaternion()
+                    if prev_hq is not None and hq.dot(prev_hq) < 0.0:
+                        hq.negate()
+                    prev_hq = hq.copy()
+                    _set_bone_rotation(hand, hq, fr)
+
+                max_off = max(max_off, sm["off"])
+                max_elbow = max(max_elbow, (l_pose.translation - sm["elbow"]).length)
+                max_wrist = max(max_wrist, ((l_pose @ w_loc) - sm["wrist"]).length)
+                if not sm["reach"]:
+                    unreachable += 1
+
+            txt = ("%s: %d frames, tirei até %.0f° fora do X; cotovelo mudou até %.2f, pulso até %.3f"
+                   % (lower.name, len(samples), max_off, max_elbow, max_wrist))
+            if driver is not upper:
+                txt += "; braço girado por %s (%s é travado, ficou sem key)" % (driver.name, upper.name)
+            if hand_mode == 'REST' and frames:
+                reset = _reset_hand_rotation(fcurves, lower, side, frames[0], frames[-1])
+                if reset:
+                    txt += "; mão na pose padrão"
+            if unreachable:
+                txt += " (%d frames com o braço esticado no limite)" % unreachable
+            report.append(txt)
+    finally:
+        scene.frame_set(int(saved_frame), subframe=saved_sub)
+
+    for fc in fcurves:
+        fc.update()
+    return {"report": report, "chains": [(u.name, l.name, h.name if h else "") for _s, u, l, h in chains]}
+
+
+class ARMFLIP_OT_elbow_x(bpy.types.Operator):
+    bl_idname = "armflip.elbow_x"
+    bl_label = "Cotovelo só no X"
+    bl_description = ("Faz os dois LowerArm girarem só no eixo X (o vermelho, a dobra do cotovelo) "
+                      "mantendo o pulso no lugar, e deixa as mãos na pose padrão (retas, sem rotação)")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    hand_mode: bpy.props.EnumProperty(
+        name="Mão",
+        description="O que fazer com a rotação das mãos",
+        items=[
+            ('REST', "Pose padrão", "Zera a rotação das mãos: elas ficam retas, alinhadas com o antebraço"),
+            ('KEEP', "Manter direção", "Gira a mão para ela continuar apontando para onde apontava antes"),
+            ('NONE', "Não mexer", "Deixa as curvas da mão como estão"),
+        ],
+        default='REST')
+
+    @classmethod
+    def poll(cls, context):
+        return _validation_target(context) is not None
+
+    def execute(self, context):
+        obj = _validation_target(context)
+        ts = context.scene.tool_settings
+        autokey = ts.use_keyframe_insert_auto
+        ts.use_keyframe_insert_auto = False
+        try:
+            res = _lock_elbows_x(context, obj, self.hand_mode)
+        finally:
+            ts.use_keyframe_insert_auto = autokey
+        if isinstance(res, str):
+            self.report({'ERROR'}, res)
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Cotovelo só no X  |  " + "  |  ".join(res["report"]))
+        return {'FINISHED'}
+
+
+class ARMFLIP_PT_panel(bpy.types.Panel):
+    bl_label = "Flip Tool"
+    bl_idname = "ARMFLIP_PT_panel"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Flip Tool"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator(ARMFLIP_OT_flip_reset.bl_idname, icon='ARMATURE_DATA')
+        layout.separator()
+        layout.operator(ARMFLIP_OT_aimspace.bl_idname, icon='EMPTY_ARROWS')
+        layout.separator()
+        layout.operator(ARMFLIP_OT_elbow_x.bl_idname, icon='CON_ROTLIMIT')
+        layout.separator()
+        layout.operator(ARMFLIP_OT_delete_source.bl_idname, icon='TRASH')
+        layout.separator()
+        _draw_validation(layout, context)
+        layout.separator()
+        _draw_update(layout)
+
+
+# ---------------------------------------------------------------------------
+# Atualizacao pelo GitHub
+# Publicar versao nova: subir a versao no bl_info, criar um Release no GitHub
+# com a tag "vX.Y.Z" e anexar o arquivo armature_flip_reset.py. Todo mundo que
+# tem o plugin ve o aviso no painel e atualiza com 1 clique.
+# ---------------------------------------------------------------------------
+import os
+import json
+import threading
+import urllib.request
+
+UPDATE_REPO = "flobodo/flip-tool-blender"
+UPDATE_ASSET = "armature_flip_reset.py"
+# FLIPTOOL_UPDATE_API troca o servidor (usado nos testes com servidor local)
+UPDATE_API = os.environ.get("FLIPTOOL_UPDATE_API", "https://api.github.com")
+
+_upd = {"state": "IDLE", "latest": "", "url": "", "msg": "", "notes": ""}
+
+
+def _ver_tuple(text):
+    """'v1.4.2' / '1.4.2' -> (1, 4, 2); None se nao der."""
+    text = str(text).strip().lstrip("vV").split("-")[0]
+    try:
+        return tuple(int(p) for p in text.split("."))
+    except ValueError:
+        return None
+
+
+def _current_version():
+    return tuple(bl_info["version"])
+
+
+def _http_get(url, timeout):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "FlipTool-Blender-Updater",
+        "Accept": "application/vnd.github+json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _redraw_panels():
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+def _watch_state():
+    """Timer: redesenha o painel enquanto a thread trabalha."""
+    _redraw_panels()
+    if _upd["state"] in {"CHECKING", "DOWNLOADING"}:
+        return 0.3
+    return None
+
+
+def _check_thread():
+    try:
+        data = json.loads(_http_get("%s/repos/%s/releases/latest" % (UPDATE_API, UPDATE_REPO), 8))
+        tag = data.get("tag_name", "")
+        latest = _ver_tuple(tag)
+        url = ""
+        for asset in data.get("assets", []):
+            if asset.get("name") == UPDATE_ASSET:
+                url = asset.get("browser_download_url", "")
+        if latest is None or not url:
+            _upd.update(state="ERROR", msg="Release '%s' sem o arquivo %s" % (tag, UPDATE_ASSET))
+        elif latest > _current_version():
+            _upd.update(state="AVAILABLE", latest=".".join(map(str, latest)), url=url, msg="",
+                        notes=(data.get("name") or "").strip())
+        else:
+            _upd.update(state="UPTODATE", latest=".".join(map(str, latest)))
+    except Exception as e:  # sem internet, repo fora do ar etc.
+        _upd.update(state="ERROR", msg="Não deu pra checar: %s" % e)
+
+
+def _start_check():
+    if _upd["state"] in {"CHECKING", "DOWNLOADING", "DONE"}:
+        return
+    _upd.update(state="CHECKING", msg="")
+    threading.Thread(target=_check_thread, daemon=True).start()
+    if not bpy.app.timers.is_registered(_watch_state):
+        bpy.app.timers.register(_watch_state, first_interval=0.3)
+
+
+def _validate_download(raw, expected):
+    """Confere que o arquivo baixado e mesmo o plugin, inteiro, na versao certa."""
+    import ast
+    src = raw.decode("utf-8")
+    tree = ast.parse(src)
+    version = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "bl_info" for t in node.targets):
+            info = ast.literal_eval(node.value)
+            version = tuple(info.get("version", ()))
+    if version is None:
+        raise ValueError("arquivo baixado não tem bl_info")
+    if version != expected:
+        raise ValueError("versão no arquivo (%s) diferente do release (%s)"
+                         % (".".join(map(str, version)), ".".join(map(str, expected))))
+    names = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+    if not {"register", "unregister"} <= names:
+        raise ValueError("arquivo baixado incompleto")
+    return src
+
+
+def _install_thread():
+    try:
+        raw = _http_get(_upd["url"], 30)
+        src = _validate_download(raw, _ver_tuple(_upd["latest"]))
+        path = os.path.abspath(__file__)
+        tmp = path + ".novo"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(src)
+        # guarda a versao atual como .bak antes de trocar
+        backup = path + ".bak"
+        if os.path.exists(backup):
+            os.remove(backup)
+        os.replace(path, backup)
+        os.replace(tmp, path)
+        _upd.update(state="DONE", msg="")
+    except Exception as e:
+        _upd.update(state="ERROR", msg="Falhou ao atualizar: %s" % e)
+
+
+def _reload_self():
+    """Recarrega o plugin do disco (depois que o operador terminou)."""
+    import addon_utils
+    name = __name__
+    addon_utils.disable(name, default_set=False)
+    addon_utils.enable(name, default_set=False)
+    _redraw_panels()
+    return None
+
+
+def _startup_check():
+    # respeita "Allow Online Access" das Preferences (Blender 4.2+)
+    if getattr(bpy.app, "online_access", True):
+        _start_check()
+    return None
+
+
+class ARMFLIP_OT_update_check(bpy.types.Operator):
+    bl_idname = "armflip.update_check"
+    bl_label = "Procurar atualização"
+    bl_description = "Procura uma versão nova do Flip Tool no GitHub"
+
+    def execute(self, context):
+        if _upd["state"] in {"ERROR", "UPTODATE", "AVAILABLE"}:
+            _upd["state"] = "IDLE"
+        _start_check()
+        return {'FINISHED'}
+
+
+class ARMFLIP_OT_update_install(bpy.types.Operator):
+    bl_idname = "armflip.update_install"
+    bl_label = "Atualizar agora"
+    bl_description = "Baixa a versão nova do GitHub, troca o arquivo do plugin e recarrega"
+
+    @classmethod
+    def poll(cls, context):
+        return _upd["state"] == "AVAILABLE"
+
+    def execute(self, context):
+        _upd.update(state="DOWNLOADING", msg="")
+        threading.Thread(target=_install_thread, daemon=True).start()
+        bpy.app.timers.register(_watch_state, first_interval=0.3)
+        return {'FINISHED'}
+
+
+class ARMFLIP_OT_update_reload(bpy.types.Operator):
+    bl_idname = "armflip.update_reload"
+    bl_label = "Recarregar plugin"
+    bl_description = "Carrega a versão nova sem reiniciar o Blender"
+
+    def execute(self, context):
+        bpy.app.timers.register(_reload_self, first_interval=0.1)
+        return {'FINISHED'}
+
+
+def _draw_update(layout):
+    st = _upd["state"]
+    cur = ".".join(map(str, _current_version()))
+    if st == "AVAILABLE":
+        box = layout.box()
+        box.alert = True
+        box.label(text="Versão nova: %s (você tem %s)" % (_upd["latest"], cur), icon='ERROR')
+        if _upd["notes"]:
+            box.label(text=_upd["notes"])
+        box.operator(ARMFLIP_OT_update_install.bl_idname, icon='IMPORT')
+    elif st == "DOWNLOADING":
+        layout.box().label(text="Baixando %s..." % _upd["latest"], icon='SORTTIME')
+    elif st == "DONE":
+        box = layout.box()
+        box.label(text="Atualizado para %s" % _upd["latest"], icon='CHECKMARK')
+        box.operator(ARMFLIP_OT_update_reload.bl_idname, icon='FILE_REFRESH')
+    else:
+        row = layout.row(align=True)
+        if st == "CHECKING":
+            row.label(text="v%s  procurando..." % cur)
+        elif st == "UPTODATE":
+            row.label(text="v%s  (última versão)" % cur, icon='CHECKMARK')
+        elif st == "ERROR":
+            row.label(text="v%s" % cur, icon='ERROR')
+        else:
+            row.label(text="v%s" % cur)
+        row.operator(ARMFLIP_OT_update_check.bl_idname, text="", icon='FILE_REFRESH')
+        if st == "ERROR" and _upd["msg"]:
+            layout.label(text=_upd["msg"][:90])
+
+
+classes = (ARMFLIP_ValRow, ARMFLIP_ValSettings,
+           ARMFLIP_OT_update_check, ARMFLIP_OT_update_install, ARMFLIP_OT_update_reload,
+           ARMFLIP_OT_flip_reset, ARMFLIP_OT_aimspace,
+           ARMFLIP_OT_delete_source, ARMFLIP_OT_elbow_x,
+           ARMFLIP_OT_validate, ARMFLIP_OT_val_goto,
+           ARMFLIP_PT_panel)
+
+
+def register():
+    for c in classes:
+        bpy.utils.register_class(c)
+    bpy.types.Scene.armflip_val = bpy.props.PointerProperty(type=ARMFLIP_ValSettings)
+    bpy.types.Scene.armflip_val_rows = bpy.props.CollectionProperty(type=ARMFLIP_ValRow)
+    if not bpy.app.background:
+        bpy.app.timers.register(_startup_check, first_interval=3.0)
+
+
+def unregister():
+    for fn in (_startup_check, _watch_state):
+        if bpy.app.timers.is_registered(fn):
+            bpy.app.timers.unregister(fn)
+    del bpy.types.Scene.armflip_val_rows
+    del bpy.types.Scene.armflip_val
+    for c in reversed(classes):
+        bpy.utils.unregister_class(c)
+
+
+if __name__ == "__main__":
+    register()
