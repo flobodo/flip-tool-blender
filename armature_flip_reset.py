@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Armature Flip & Reset",
     "author": "caio",
-    "version": (1, 8, 2),
+    "version": (1, 9, 0),
     "blender": (4, 4, 0),
     "location": "View3D > Barra lateral (N) > Flip Tool",
     "description": "1 clique: gira o 'Armature' 180 no Z global, copia a animação para o 'armature' (Rokoko retarget) e finaliza o loop. Compatível com Blender 4.4 e 5.0",
@@ -748,11 +748,13 @@ class ARMFLIP_OT_aimspace(bpy.types.Operator):
 # (validationFolders/CurveAnim*):
 #   CurveAnimBoundsValid     altura minima e distancia maxima do HumanoidRootPart
 #   CurveAnimSpeedBounded    velocidade de cada parte, amostrada a 30 Hz
-#   CurveAnimPositionBounded so o LowerTorso pode transladar (resto: 0.3 stud)
+#   CurveAnimPositionBounded translacao de cada junta (menos LowerTorso)
 #   CurveAnimRotationBounded velocidade de rotacao (desligada por padrao la)
 #   CurveAnimLengthBounded   duracao maxima
-# Os limites sao flags do servidor da Roblox e podem mudar: por isso todos
-# sao ajustaveis no painel.
+# Os limites sao flags que a Roblox muda sem aviso (a separacao de junta foi
+# de 0.3 para 170 studs, a distancia do root de 25 para 7.4). Por isso ficam
+# nas preferencias do addon, valem para todos os arquivos, e o botao
+# "Buscar limites da Roblox" le os valores do dia.
 # =====================================================================
 R15_PARENT = {
     "LowerTorso": "HumanoidRootPart",
@@ -773,6 +775,69 @@ R15_PARENT = {
 }
 ROOT_BONE = "HumanoidRootPart"
 VALIDATION_HZ = 30.0   # taxa fixa em que a Roblox amostra a animacao
+
+# flags publicas do Roblox Studio: e daqui que o validador de la tira os limites
+ROBLOX_FLAGS_URL = "https://clientsettingscdn.roblox.com/v2/settings/application/PCStudioApp"
+# preferencia -> (flag, valor do codigo da Roblox quando a flag nao vem, fator)
+ROBLOX_LIMIT_FLAGS = {
+    "lim_max_speed": ("FStringUGCValidationMaxAnimationDeltas", 1.5, VALIDATION_HZ),
+    "lim_max_distance": ("FStringUGCValidationMaxAnimationBounds", 25.0, 1.0),
+    "lim_min_height": ("FStringUGCValidateAnimationHeightTol", -3.1, 1.0),
+    "lim_max_separation": ("FStringUGCValidateMaxAnimationMovement", 0.3, 1.0),
+    "lim_max_length": ("FStringUGCValidationMaxAnimationLength", 10.0, 1.0),
+}
+# o que a Roblox usava em 10/12/2026: vale ate alguem apertar o botao
+LIMIT_DEFAULTS = {
+    "lim_max_speed": 51.0,
+    "lim_max_distance": 7.4,
+    "lim_min_height": -3.1,
+    "lim_max_separation": 170.0,
+    "lim_max_length": 10.0,
+}
+
+
+def _parse_roblox_limits(text):
+    """Tira os limites de emote do texto das flags da Roblox (site ou arquivo do
+    Studio). Flag que nao vem usa o valor do codigo da Roblox. None se o texto
+    nao for uma lista de flags."""
+    if not text or "UGCValidat" not in text:
+        return None
+
+    def flag(name):
+        m = re.search(r'"%s"\s*:\s*"([^"]*)"' % re.escape(name), text)
+        if not m:
+            return None
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+
+    out = {}
+    for key, (name, fallback, factor) in ROBLOX_LIMIT_FLAGS.items():
+        v = flag(name)
+        out[key] = (fallback if v is None else v) * factor
+    # a separacao pode ter um valor proprio por parte: vale o mais apertado
+    for raw in re.findall(r'"FStringUGCValidateMaxAnimationMovement[A-Z][A-Za-z]+"\s*:\s*"([^"]+)"', text):
+        try:
+            out["lim_max_separation"] = min(out["lim_max_separation"], float(raw))
+        except ValueError:
+            pass
+    return out
+
+
+def _limits(context):
+    """Limites em uso: os das preferencias do addon; sem addon, os de fabrica."""
+    class _L:
+        pass
+    lim = _L()
+    prefs = _prefs(context)
+    for key, default in LIMIT_DEFAULTS.items():
+        setattr(lim, key[4:], getattr(prefs, key, default) if prefs is not None else default)
+    return lim
+
+
+def _fmt_limit(v):
+    return ("%.2f" % v).rstrip("0").rstrip(".")
 
 
 def _validation_target(context):
@@ -938,13 +1003,13 @@ def _run_validation(context, obj, st):
 
     add("Duração", "%.2f s  (máx %.1f)" % (duration, st.max_length),
         duration <= st.max_length, end, "", 0 if duration <= st.max_length else 1)
-    add("Velocidade", "%.1f studs/s  (máx %.1f)" % (spd[0] * VALIDATION_HZ, st.max_speed),
+    add("Velocidade", "%.1f studs/s  (máx %s)" % (spd[0] * VALIDATION_HZ, _fmt_limit(st.max_speed)),
         spd[3] == 0, spd[1], spd[2], spd[3])
-    add("Distância do root", "%.2f studs  (máx %.1f)" % (far[0], st.max_distance),
+    add("Distância do root", "%.2f studs  (máx %s)" % (far[0], _fmt_limit(st.max_distance)),
         far[3] == 0, far[1], far[2], far[3])
     add("Altura mínima", "%.2f studs  (mín %.2f)" % (low[0] or 0.0, st.min_height),
         low[3] == 0, low[1], low[2], low[3])
-    add("Separação da junta", "%.2f studs  (máx %.2f)" % (sep[0], st.max_separation),
+    add("Separação da junta", "%.2f studs  (máx %s)" % (sep[0], _fmt_limit(st.max_separation)),
         sep[3] == 0, sep[1], sep[2], sep[3])
     add("Giro", "%.0f °/s  (máx %.0f)" % (rsp[0] * VALIDATION_HZ, st.max_rot_speed),
         rsp[3] == 0, rsp[1], rsp[2], rsp[3], skipped=not st.check_rot_speed)
@@ -969,30 +1034,6 @@ class ARMFLIP_ValSettings(bpy.types.PropertyGroup):
         name="Studs por unidade",
         description="Quantos studs do Roblox vale 1 unidade do Blender neste rig (rig padrão R15 = 1)",
         default=1.0, min=0.0001, soft_max=100.0)
-    max_speed: bpy.props.FloatProperty(
-        name="Velocidade máx (studs/s)",
-        description="Velocidade máxima de cada parte em relação ao HumanoidRootPart. "
-                    "30 = 1 stud por frame a 30 fps (o que o servidor da Roblox já acusou). "
-                    "O validador do Studio vem com 45 (1.5 stud por frame)",
-        default=30.0, min=0.1, soft_max=120.0)
-    max_distance: bpy.props.FloatProperty(
-        name="Distância máx do root",
-        description="Distância máxima do centro de cada parte até o HumanoidRootPart, em studs",
-        default=25.0, min=0.1, soft_max=100.0)
-    min_height: bpy.props.FloatProperty(
-        name="Altura mínima",
-        description="Altura mais baixa que o centro de uma parte pode ficar em relação ao "
-                    "HumanoidRootPart, em studs (o chão fica em -3.0)",
-        default=-3.1, soft_min=-10.0, max=0.0)
-    max_separation: bpy.props.FloatProperty(
-        name="Separação máx da junta",
-        description="Quanto a junta de uma parte pode se afastar do pai, em studs. "
-                    "Só o LowerTorso pode mudar de posição; o resto só gira",
-        default=0.3, min=0.0, soft_max=5.0)
-    max_length: bpy.props.FloatProperty(
-        name="Duração máx (s)",
-        description="Duração máxima do emote em segundos",
-        default=10.0, min=0.1, soft_max=60.0)
     check_rot_speed: bpy.props.BoolProperty(
         name="Checar velocidade de giro",
         description="Também reprova partes girando rápido demais (a Roblox ainda deixa esta checagem desligada)",
@@ -1032,9 +1073,11 @@ class ARMFLIP_OT_validate(bpy.types.Operator):
         class _S:
             pass
         cfg = _S()
-        for k in ("studs_per_unit", "max_speed", "max_distance", "min_height",
-                  "max_separation", "max_length", "check_rot_speed", "max_rot_speed"):
+        for k in ("studs_per_unit", "check_rot_speed", "max_rot_speed"):
             setattr(cfg, k, getattr(st, k))
+        lim = _limits(context)
+        for k in ("max_speed", "max_distance", "min_height", "max_separation", "max_length"):
+            setattr(cfg, k, getattr(lim, k))
         cfg.use_action_range = not st.use_timeline
 
         res = _run_validation(context, obj, cfg)
@@ -1098,6 +1141,52 @@ class ARMFLIP_OT_val_goto(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class ARMFLIP_OT_fetch_limits(bpy.types.Operator):
+    bl_idname = "armflip.fetch_limits"
+    bl_label = "Buscar limites da Roblox"
+    bl_description = ("Lê os limites de emote que a Roblox está usando hoje e guarda nas "
+                      "preferências. Vale para todos os arquivos. Sem internet, usa o que o "
+                      "Roblox Studio deste PC baixou por último")
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        prefs = _prefs(context)
+        if prefs is None:
+            self.report({'ERROR'}, "Instale o Flip Tool como addon para guardar os limites")
+            return {'CANCELLED'}
+        lim, source = None, ""
+        if getattr(bpy.app, "online_access", True):
+            try:
+                lim = _parse_roblox_limits(_http_get(ROBLOX_FLAGS_URL, 25).decode("utf-8", "replace"))
+                source = "site da Roblox"
+            except Exception:
+                lim = None
+        if lim is None:
+            path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Roblox", "ClientSettings",
+                                "StudioAppSettings.json")
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    lim = _parse_roblox_limits(fh.read())
+                source = "Roblox Studio deste PC"
+            except OSError:
+                lim = None
+        if lim is None:
+            self.report({'ERROR'}, "Não deu pra ler os limites da Roblox. Confira a internet")
+            return {'CANCELLED'}
+
+        changed = [k for k, v in lim.items() if abs(getattr(prefs, k) - v) > 1e-6]
+        for k, v in lim.items():
+            setattr(prefs, k, v)
+        prefs.limites_em = "%s, %s" % (time.strftime("%d/%m/%Y"), source)
+        context.preferences.is_dirty = True
+        if changed:
+            self.report({'WARNING'}, "A Roblox mudou %d limite(s). Valide a dança de novo" % len(changed))
+        else:
+            self.report({'INFO'}, "Limites conferidos: iguais aos da Roblox")
+        _redraw_panels()
+        return {'FINISHED'}
+
+
 def _draw_validation(layout, context):
     scene = context.scene
     st = scene.armflip_val
@@ -1119,11 +1208,17 @@ def _draw_validation(layout, context):
               emboss=False)
     if st.show_limits:
         col = box.column(align=True)
-        col.prop(st, "max_speed")
-        col.prop(st, "max_distance")
-        col.prop(st, "min_height")
-        col.prop(st, "max_separation")
-        col.prop(st, "max_length")
+        prefs = _prefs(context)
+        if prefs is not None:
+            col.prop(prefs, "lim_max_speed")
+            col.prop(prefs, "lim_max_distance")
+            col.prop(prefs, "lim_min_height")
+            col.prop(prefs, "lim_max_separation")
+            col.prop(prefs, "lim_max_length")
+            col.operator(ARMFLIP_OT_fetch_limits.bl_idname, icon='URL')
+            col.label(text="Lidos da Roblox em %s" % prefs.limites_em if prefs.limites_em
+                      else "Valores da Roblox em 10/12/2026", icon='INFO')
+            col.separator()
         col.prop(st, "studs_per_unit")
         col.prop(st, "use_timeline")
         col.prop(st, "check_rot_speed")
@@ -1811,10 +1906,45 @@ class ARMFLIP_Prefs(bpy.types.AddonPreferences):
         description="Deixe vazio: o plugin descobre sozinho. Só preencha se o dono pedir",
         default="", update=_mark_prefs_dirty)
 
+    # limites da validacao de emote: valem para todos os arquivos
+    lim_max_speed: bpy.props.FloatProperty(
+        name="Velocidade máx (studs/s)",
+        description="Velocidade máxima de cada parte em relação ao HumanoidRootPart. "
+                    "Flag da Roblox: UGCValidationMaxAnimationDeltas (studs por 1/30 s) x 30",
+        default=LIMIT_DEFAULTS["lim_max_speed"], min=0.1, soft_max=120.0, update=_mark_prefs_dirty)
+    lim_max_distance: bpy.props.FloatProperty(
+        name="Distância máx do root",
+        description="Distância máxima do centro de cada parte até o HumanoidRootPart, em studs. "
+                    "Flag da Roblox: UGCValidationMaxAnimationBounds",
+        default=LIMIT_DEFAULTS["lim_max_distance"], min=0.1, soft_max=100.0, update=_mark_prefs_dirty)
+    lim_min_height: bpy.props.FloatProperty(
+        name="Altura mínima",
+        description="Altura mais baixa que o centro de uma parte pode ficar em relação ao "
+                    "HumanoidRootPart, em studs (o chão fica em -3.0). "
+                    "Flag da Roblox: UGCValidateAnimationHeightTol",
+        default=LIMIT_DEFAULTS["lim_min_height"], soft_min=-10.0, max=0.0, update=_mark_prefs_dirty)
+    lim_max_separation: bpy.props.FloatProperty(
+        name="Separação máx da junta",
+        description="Quanto a junta de uma parte (menos o LowerTorso) pode sair do lugar, em studs. "
+                    "Flag da Roblox: UGCValidateMaxAnimationMovement. Era 0.3; hoje a Roblox usa "
+                    "170, ou seja, na prática não reprova",
+        default=LIMIT_DEFAULTS["lim_max_separation"], min=0.0, soft_max=200.0, update=_mark_prefs_dirty)
+    lim_max_length: bpy.props.FloatProperty(
+        name="Duração máx (s)",
+        description="Duração máxima do emote em segundos. "
+                    "Flag da Roblox: UGCValidationMaxAnimationLength",
+        default=LIMIT_DEFAULTS["lim_max_length"], min=0.1, soft_max=60.0, update=_mark_prefs_dirty)
+    limites_em: bpy.props.StringProperty(default="")
+
     def draw(self, context):
         col = self.layout.column()
         col.prop(self, "entregador")
         col.prop(self, "endereco")
+        col.separator()
+        col.label(text="Limites da validação de emote (Roblox)")
+        for key in LIMIT_DEFAULTS:
+            col.prop(self, key)
+        col.operator("armflip.fetch_limits", icon='URL')
 
 
 class ARMFLIP_Delivery(bpy.types.PropertyGroup):
@@ -2027,7 +2157,10 @@ def _delivery_validation(context):
             why = why[7:]
         return {"rodou": False, "passou": False, "resumo": "não validou: %s" % why}
     st = context.scene.armflip_val
-    return {"rodou": True, "passou": bool(st.passed), "resumo": st.summary, "alvo": st.target}
+    linhas = [{"rotulo": r.label, "texto": r.text, "ok": bool(r.ok), "pulou": bool(r.skipped),
+               "osso": r.bone, "vezes": int(r.count)} for r in context.scene.armflip_val_rows]
+    return {"rodou": True, "passou": bool(st.passed), "resumo": st.summary, "alvo": st.target,
+            "linhas": linhas}
 
 
 def _delivery_url(override):
@@ -2188,7 +2321,7 @@ classes = (ARMFLIP_ValRow, ARMFLIP_ValSettings,
            ARMFLIP_OT_update_check, ARMFLIP_OT_update_install, ARMFLIP_OT_update_reload,
            ARMFLIP_OT_flip_reset, ARMFLIP_OT_aimspace,
            ARMFLIP_OT_delete_source, ARMFLIP_OT_elbow_x,
-           ARMFLIP_OT_validate, ARMFLIP_OT_val_goto,
+           ARMFLIP_OT_validate, ARMFLIP_OT_fetch_limits, ARMFLIP_OT_val_goto,
            ARMFLIP_PT_panel)
 
 

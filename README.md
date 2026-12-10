@@ -5,7 +5,7 @@ Plugin de animação para Roblox no Blender 4.4 e 5.0.
 - **Flipar e Copiar Animação:** gira o `Armature` 180° e copia a animação pro rig `armature`.
 - **Mira do Tronco**
 - **Cotovelo só no X:** antebraço gira só no X, pulso no lugar, mãos na pose padrão. Não grava em bone de configuração (rotação travada).
-- **Validação Roblox:** confere a dança com as regras de emote UGC (velocidade, distância, altura, separação de partes, duração).
+- **Validação Roblox:** confere a dança com as regras de emote UGC (velocidade, distância, altura, separação de partes, duração). Os limites são os que a Roblox usa hoje e ficam nas preferências do addon; o botão **Buscar limites da Roblox** (em Limites) lê os valores do dia, porque a Roblox muda esses números sem avisar.
 - **Entrega:** escreva o seu nome, o nome da dança e clique em **Enviar dança**. O plugin faz o bake do RBX Animations e entrega a dança. Não precisa de conta nem de token.
 
 ## Entregar uma dança
