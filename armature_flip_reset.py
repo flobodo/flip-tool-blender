@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Armature Flip & Reset",
     "author": "caio",
-    "version": (1, 5, 1),
+    "version": (1, 6, 0),
     "blender": (4, 4, 0),
     "location": "View3D > Barra lateral (N) > Flip Tool",
     "description": "1 clique: gira o 'Armature' 180 no Z global, copia a animação para o 'armature' (Rokoko retarget) e finaliza o loop. Compatível com Blender 4.4 e 5.0",
@@ -1549,6 +1549,8 @@ class ARMFLIP_PT_panel(bpy.types.Panel):
         layout.separator()
         _draw_validation(layout, context)
         layout.separator()
+        _draw_delivery(layout, context)
+        layout.separator()
         _draw_update(layout)
 
 
@@ -1766,7 +1768,347 @@ def _draw_update(layout):
             layout.label(text=_upd["msg"][:90])
 
 
+# ---------------------------------------------------------------------------
+# Entrega: bake do RBX Animations -> repositorio privado no GitHub
+# Cada danca vira dancas/<quem entregou>/<nome da danca>.json, com o bake (o
+# mesmo texto que o botao Bake poe no clipboard) e os dados da entrega.
+# Reenviar com o mesmo nome cria uma revisao nova no historico do Git.
+# O token fica nas preferencias do addon de cada pessoa, nunca neste arquivo.
+# ---------------------------------------------------------------------------
+import re
+import time
+import zlib
+import base64
+import urllib.error
+import urllib.parse
+
+DELIVERY_REPO = "flobodo/emotes-entregas"
+DELIVERY_DIR = "dancas"
+DELIVERY_FORMAT = "fliptool-entrega/1"
+# FLIPTOOL_DELIVERY_API troca o servidor (usado nos testes com servidor local)
+DELIVERY_API = os.environ.get("FLIPTOOL_DELIVERY_API", "https://api.github.com")
+RBX_ADDON = "roblox_animations_importer_exporter"
+
+_dlv = {"state": "IDLE", "msg": ""}
+
+
+def _mark_prefs_dirty(self, context):
+    # sem isto o Blender nao salva sozinho o que foi digitado no painel
+    context.preferences.is_dirty = True
+
+
+class ARMFLIP_Prefs(bpy.types.AddonPreferences):
+    bl_idname = __name__
+
+    entregador: bpy.props.StringProperty(
+        name="Seu nome",
+        description="Quem está entregando a dança. Vai junto no arquivo, só para catalogar",
+        default="", update=_mark_prefs_dirty)
+    gh_repo: bpy.props.StringProperty(
+        name="Repositório",
+        description="Repositório do GitHub que recebe as danças, no formato dono/nome",
+        default=DELIVERY_REPO, update=_mark_prefs_dirty)
+    gh_token: bpy.props.StringProperty(
+        name="Token",
+        description="Token do GitHub com permissão de escrita no repositório das danças",
+        default="", subtype='PASSWORD', update=_mark_prefs_dirty)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.prop(self, "entregador")
+        col.prop(self, "gh_repo")
+        col.prop(self, "gh_token")
+
+
+class ARMFLIP_Delivery(bpy.types.PropertyGroup):
+    dance_name: bpy.props.StringProperty(
+        name="Dança",
+        description="Nome da dança. Vazio: usa o nome da action")
+    show_cfg: bpy.props.BoolProperty(name="Configurar envio", default=False)
+
+
+def _prefs(context):
+    addon = context.preferences.addons.get(__name__)
+    return addon.preferences if addon else None
+
+
+def _safe_name(text):
+    """Nome que serve de arquivo e de pasta no repositorio."""
+    text = re.sub(r'[<>:"/\\|?*#%\x00-\x1f]', "_", str(text))
+    return re.sub(r"\s+", " ", text).strip().strip(".")[:80]
+
+
+def _rbx_armature(context):
+    """Rig escolhido no painel do RBX Animations."""
+    settings = getattr(context.scene, "rbx_anim_settings", None)
+    name = getattr(settings, "rbx_anim_armature", "") if settings else ""
+    ob = bpy.data.objects.get(name) if name else None
+    return ob if ob is not None and ob.type == 'ARMATURE' else None
+
+
+def _action_name(ob):
+    ad = ob.animation_data if ob is not None else None
+    return ad.action.name if ad and ad.action else ""
+
+
+def _default_dance_name(context):
+    for ob in (_rbx_armature(context), _validation_target(context)):
+        name = _safe_name(_action_name(ob))
+        if name:
+            return name
+    path = bpy.data.filepath
+    return _safe_name(os.path.splitext(os.path.basename(path))[0]) if path else ""
+
+
+def _rbx_module():
+    """Modulo do RBX Animations que tem o serialize (a base do botao Bake)."""
+    import sys
+    import importlib
+    for name in list(sys.modules):
+        if name == RBX_ADDON or name.endswith("." + RBX_ADDON):
+            try:
+                return importlib.import_module(name + ".operators.animation_ops")
+            except Exception:
+                return None
+    return None
+
+
+def _bake(context):
+    """Faz o mesmo bake do botao do RBX Animations.
+    Devolve (texto_base64, info) ou (None, mensagem de erro)."""
+    ao = _rbx_armature(context)
+    if ao is None:
+        return None, "Escolha o rig no painel do RBX Animations antes de enviar"
+
+    wm = context.window_manager
+    mod = _rbx_module()
+    if mod is not None and hasattr(mod, "serialize"):
+        try:
+            if hasattr(mod, "get_scene_fps") and hasattr(mod, "set_scene_fps"):
+                mod.set_scene_fps(mod.get_scene_fps())
+            serialized = mod.serialize(ao)
+        except Exception as e:
+            return None, "Bake falhou: %s" % e
+        if not serialized:
+            return None, "Bake falhou: o RBX Animations não devolveu a animação"
+        raw = json.dumps(serialized, separators=(",", ":"))
+        b64 = base64.b64encode(zlib.compress(raw.encode("utf-8"))).decode("ascii")
+        try:
+            wm.clipboard = b64  # igual ao botao Bake: da pra colar no Roblox tambem
+        except Exception:
+            pass
+    elif hasattr(bpy.types, "OBJECT_OT_rbxanims_bake"):
+        # versao do RBX Animations sem o modulo esperado: usa o botao e le o clipboard
+        try:
+            wm.clipboard = ""
+            bpy.ops.object.rbxanims_bake()
+            b64 = wm.clipboard
+            serialized = json.loads(zlib.decompress(base64.b64decode(b64)))
+        except Exception as e:
+            return None, "Bake falhou: %s" % e
+    else:
+        return None, "Addon RBX Animations (Roblox Animations) não está ativo"
+
+    if not isinstance(serialized, dict) or not serialized.get("kfs"):
+        return None, "Bake vazio: a animação não tem keyframes"
+    scene = context.scene
+    info = {
+        "duracao": round(float(serialized.get("t", 0.0)), 3),
+        "keyframes": len(serialized["kfs"]),
+        "fps": round(scene.render.fps / scene.render.fps_base, 3),
+        "rig": ao.name,
+        "action": _action_name(ao) or _action_name(_validation_target(context)),
+    }
+    return b64, info
+
+
+def _delivery_validation(context):
+    """Roda o Validar Dança e devolve o resultado, pra ir junto na entrega."""
+    if _validation_target(context) is None:
+        return {"rodou": False, "passou": False, "resumo": "sem armature para validar"}
+    try:
+        bpy.ops.armflip.validate()
+    except Exception as e:
+        why = str(e).strip()
+        if why.startswith("Error: "):
+            why = why[7:]
+        return {"rodou": False, "passou": False, "resumo": "não validou: %s" % why}
+    st = context.scene.armflip_val
+    return {"rodou": True, "passou": bool(st.passed), "resumo": st.summary, "alvo": st.target}
+
+
+def _gh_request(method, url, token, body=None, timeout=30):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "User-Agent": "FlipTool-Blender-Entrega",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "Authorization": "Bearer " + token,
+    })
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read() or b"{}")
+
+
+def _gh_error(err, repo):
+    if err.code == 401:
+        return "Token recusado pelo GitHub. Confira o token em 'Configurar envio'"
+    if err.code in (403, 404):
+        return "Sem acesso ao repositório %s. Confira o nome e se o token pode escrever nele" % repo
+    if err.code == 409:
+        return "Outra entrega com este nome entrou agora. Envie de novo"
+    return "GitHub respondeu erro %d" % err.code
+
+
+def _delivery_path(person, dance):
+    parts = (DELIVERY_DIR, person, dance + ".json")
+    return "/".join(urllib.parse.quote(p, safe="") for p in parts)
+
+
+def _send_delivery(repo, token, person, dance, payload):
+    """Grava a entrega no repositorio. Devolve True se ja existia (revisao nova).
+    Levanta ValueError com a mensagem que vai pro painel."""
+    url = "%s/repos/%s/contents/%s" % (DELIVERY_API, repo, _delivery_path(person, dance))
+    sha = None
+    try:
+        sha = _gh_request("GET", url, token, timeout=15).get("sha")
+    except urllib.error.HTTPError as e:
+        # 404 = danca nova (ou repositorio sem acesso: ai o PUT abaixo avisa)
+        if e.code != 404:
+            raise ValueError(_gh_error(e, repo))
+    text = json.dumps(payload, ensure_ascii=False, indent=1)
+    body = {
+        "message": "Entrega: %s (%s)" % (dance, person),
+        "content": base64.b64encode(text.encode("utf-8")).decode("ascii"),
+    }
+    if sha:
+        body["sha"] = sha
+    try:
+        _gh_request("PUT", url, token, body, timeout=90)
+    except urllib.error.HTTPError as e:
+        raise ValueError(_gh_error(e, repo))
+    return bool(sha)
+
+
+def _delivery_thread(repo, token, person, dance, payload):
+    try:
+        again = _send_delivery(repo, token, person, dance, payload)
+        _dlv.update(state="DONE", msg="Enviado: %s%s" % (dance, " (revisão nova)" if again else ""))
+    except ValueError as e:
+        _dlv.update(state="ERROR", msg=str(e))
+    except Exception as e:  # sem internet, tempo esgotado etc.
+        _dlv.update(state="ERROR", msg="Não deu pra enviar: %s" % e)
+
+
+def _watch_delivery():
+    _redraw_panels()
+    return 0.3 if _dlv["state"] == "SENDING" else None
+
+
+class ARMFLIP_OT_deliver(bpy.types.Operator):
+    bl_idname = "armflip.deliver"
+    bl_label = "Enviar dança pro GitHub"
+    bl_description = ("Faz o bake do RBX Animations e guarda a dança no GitHub, com o seu nome "
+                      "e o nome da dança. O bake também fica no clipboard")
+
+    @classmethod
+    def poll(cls, context):
+        return _dlv["state"] != "SENDING"
+
+    def _fail(self, msg):
+        _dlv.update(state="ERROR", msg=msg)
+        self.report({'ERROR'}, msg)
+        return {'CANCELLED'}
+
+    def execute(self, context):
+        prefs = _prefs(context)
+        if prefs is None:
+            return self._fail("Instale o Flip Tool como addon para poder enviar")
+        person = _safe_name(prefs.entregador)
+        if not person:
+            return self._fail("Escreva o seu nome antes de enviar")
+        repo = prefs.gh_repo.strip().strip("/")
+        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+            return self._fail("Repositório tem que ser dono/nome. Veja em 'Configurar envio'")
+        token = prefs.gh_token.strip()
+        if not token:
+            return self._fail("Falta o token do GitHub. Cole em 'Configurar envio'")
+        if not getattr(bpy.app, "online_access", True):
+            return self._fail("Ligue 'Allow Online Access' em Preferences > System")
+        dance = _safe_name(context.scene.armflip_dlv.dance_name) or _default_dance_name(context)
+        if not dance:
+            return self._fail("Escreva o nome da dança")
+
+        validation = _delivery_validation(context)
+        b64, info = _bake(context)
+        if b64 is None:
+            return self._fail(info)
+
+        payload = {
+            "formato": DELIVERY_FORMAT,
+            "danca": dance,
+            "entregador": person,
+            "enviado_em": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "duracao": info["duracao"],
+            "keyframes": info["keyframes"],
+            "fps": info["fps"],
+            "rig": info["rig"],
+            "action": info["action"],
+            "arquivo_blend": os.path.basename(bpy.data.filepath),
+            "validacao": validation,
+            "fliptool": ".".join(map(str, _current_version())),
+            "blender": bpy.app.version_string,
+            "bake": b64,
+        }
+        _dlv.update(state="SENDING", msg="Enviando %s..." % dance)
+        threading.Thread(target=_delivery_thread, args=(repo, token, person, dance, payload),
+                         daemon=True).start()
+        if not bpy.app.timers.is_registered(_watch_delivery):
+            bpy.app.timers.register(_watch_delivery, first_interval=0.3)
+        if validation["rodou"] and not validation["passou"]:
+            self.report({'WARNING'}, "Enviando, mas a dança reprovou na validação do Roblox")
+        return {'FINISHED'}
+
+
+def _draw_delivery(layout, context):
+    box = layout.box()
+    box.label(text="Entrega (GitHub)", icon='EXPORT')
+    prefs = _prefs(context)
+    if prefs is None:
+        box.label(text="Instale o Flip Tool como addon para enviar", icon='ERROR')
+        return
+    dlv = context.scene.armflip_dlv
+
+    col = box.column(align=True)
+    col.prop(prefs, "entregador", icon='USER')
+    col.prop(dlv, "dance_name", icon='ACTION')
+    if not dlv.dance_name.strip():
+        box.label(text="Vai como: %s" % (_default_dance_name(context) or "(sem nome)"))
+
+    row = box.row()
+    row.scale_y = 1.4
+    row.operator(ARMFLIP_OT_deliver.bl_idname, icon='URL')
+
+    state = _dlv["state"]
+    if _dlv["msg"]:
+        line = box.row()
+        line.alert = state == "ERROR"
+        icon = {'SENDING': 'SORTTIME', 'DONE': 'CHECKMARK', 'ERROR': 'ERROR'}.get(state, 'INFO')
+        line.label(text=_dlv["msg"][:90], icon=icon)
+
+    head = box.row()
+    head.prop(dlv, "show_cfg", icon='TRIA_DOWN' if dlv.show_cfg else 'TRIA_RIGHT', emboss=False)
+    if dlv.show_cfg:
+        cfg = box.column(align=True)
+        cfg.prop(prefs, "gh_repo")
+        cfg.prop(prefs, "gh_token")
+        if not prefs.gh_token:
+            box.label(text="Cole o token que o dono do repositório passou")
+
+
 classes = (ARMFLIP_ValRow, ARMFLIP_ValSettings,
+           ARMFLIP_Prefs, ARMFLIP_Delivery, ARMFLIP_OT_deliver,
            ARMFLIP_OT_update_check, ARMFLIP_OT_update_install, ARMFLIP_OT_update_reload,
            ARMFLIP_OT_flip_reset, ARMFLIP_OT_aimspace,
            ARMFLIP_OT_delete_source, ARMFLIP_OT_elbow_x,
@@ -1779,14 +2121,16 @@ def register():
         bpy.utils.register_class(c)
     bpy.types.Scene.armflip_val = bpy.props.PointerProperty(type=ARMFLIP_ValSettings)
     bpy.types.Scene.armflip_val_rows = bpy.props.CollectionProperty(type=ARMFLIP_ValRow)
+    bpy.types.Scene.armflip_dlv = bpy.props.PointerProperty(type=ARMFLIP_Delivery)
     if not bpy.app.background:
         bpy.app.timers.register(_startup_check, first_interval=3.0)
 
 
 def unregister():
-    for fn in (_startup_check, _watch_state):
+    for fn in (_startup_check, _watch_state, _watch_delivery):
         if bpy.app.timers.is_registered(fn):
             bpy.app.timers.unregister(fn)
+    del bpy.types.Scene.armflip_dlv
     del bpy.types.Scene.armflip_val_rows
     del bpy.types.Scene.armflip_val
     for c in reversed(classes):

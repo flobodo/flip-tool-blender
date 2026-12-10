@@ -6,6 +6,17 @@ Plugin de animação para Roblox no Blender 4.4 e 5.0.
 - **Mira do Tronco**
 - **Cotovelo só no X:** antebraço gira só no X, pulso no lugar, mãos na pose padrão. Não grava em bone de configuração (rotação travada).
 - **Validação Roblox:** confere a dança com as regras de emote UGC (velocidade, distância, altura, separação de partes, duração).
+- **Entrega (GitHub):** escreva o seu nome, o nome da dança e clique em **Enviar dança pro GitHub**. O plugin faz o bake do RBX Animations e guarda a dança no repositório de entregas.
+
+## Entregar uma dança
+
+1. No painel do RBX Animations, escolha o rig (o mesmo de quando você usa o Bake).
+2. No Flip Tool, em **Entrega (GitHub)**, escreva **Seu nome**. Fica salvo para as próximas vezes.
+3. Escreva o nome da dança. Se deixar vazio, vai o nome da action.
+4. Na primeira vez, abra **Configurar envio** e cole o token que o dono do repositório passou.
+5. Clique em **Enviar dança pro GitHub**. O painel avisa quando chegou.
+
+Enviar de novo com o mesmo nome guarda uma revisão nova, sem apagar a anterior. O bake também fica no clipboard, como no botão Bake.
 
 ## Instalar
 
