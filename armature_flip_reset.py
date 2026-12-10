@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Armature Flip & Reset",
     "author": "caio",
-    "version": (1, 7, 0),
+    "version": (1, 8, 0),
     "blender": (4, 4, 0),
     "location": "View3D > Barra lateral (N) > Flip Tool",
     "description": "1 clique: gira o 'Armature' 180 no Z global, copia a animação para o 'armature' (Rokoko retarget) e finaliza o loop. Compatível com Blender 4.4 e 5.0",
@@ -1918,12 +1918,100 @@ def _bake(context):
     return b64, info
 
 
+def _rig_da_entrega(context, ao):
+    """Medidas do rig para o site tocar a dança em 3D num boneco de blocos:
+    ossos Motor6D, quem é pai de quem, posição de repouso, a transformação fixa
+    de quem não é animado e a caixa de cada peça. Devolve None se não der."""
+    mod = _rbx_module()
+    if mod is None:
+        return None
+    try:
+        import importlib
+        from mathutils import Matrix, Vector
+        ser = importlib.import_module(mod.__name__.rsplit(".operators", 1)[0] + ".animation.serialization")
+        back = ser.get_transform_to_blender().inverted()
+    except Exception:
+        return None
+
+    def mat(v):
+        if isinstance(v, Matrix):
+            return v
+        try:
+            return Matrix(tuple(tuple(r) for r in v))
+        except Exception:
+            return Matrix.Identity(4)
+
+    cf = lambda m: [round(x, 5) for x in ser.mat_to_cf(m)]
+    m6 = lambda pb: all(k in pb.bone for k in ("transform", "transform1", "nicetransform"))
+    ident = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]
+    scene = context.scene
+    frame = scene.frame_current
+    pose_pos = ao.data.pose_position
+    try:
+        base = {pb.name: back @ (mat(pb.bone["transform"]) @ mat(pb.bone["transform1"]))
+                for pb in ao.pose.bones if m6(pb)}
+        if not base:
+            return None
+
+        # transformação de cada osso no primeiro frame: é o que vale para quem não vem na animação
+        scene.frame_set(scene.frame_start)
+        ev = ao.evaluated_get(context.evaluated_depsgraph_get())
+        fixo = ser.serialize_animation_state(ev, back, {})
+
+        # caixa de cada peça, medida no repouso contra a posição real do osso
+        ao.data.pose_position = 'REST'
+        context.view_layer.update()
+        caixa = {}
+        for o in bpy.data.objects:
+            if o.type != 'MESH':
+                continue
+            dono = o.parent_bone if (o.parent == ao and o.parent_type == 'BONE') else ""
+            if not dono and o.name.endswith("_rig"):
+                dono = o.name[:-4]
+            if dono not in base or dono in caixa:
+                continue
+            pb = ao.pose.bones[dono]
+            inv = (back @ (pb.matrix @ mat(pb.bone["nicetransform"]).inverted())).inverted() @ back
+            cs = [inv @ (o.matrix_world @ Vector(c)) for c in o.bound_box]
+            caixa[dono] = [[round(min(c[i] for c in cs), 5) for i in range(3)],
+                           [round(max(c[i] for c in cs), 5) for i in range(3)]]
+
+        ossos = []
+        for pb in ao.pose.bones:
+            if not m6(pb):
+                continue
+            pai = pb.parent.name if (pb.parent and m6(pb.parent)) else None
+            item = {"n": pb.name, "p": pai,
+                    "b": cf(base[pai].inverted() @ base[pb.name]) if pai else cf(base[pb.name])}
+            f = fixo.get(pb.name)
+            if f and max(abs(x - y) for x, y in zip(f, ident)) > 1e-6:
+                item["f"] = [round(x, 5) for x in f]
+            if pb.name in caixa:
+                item["c"] = caixa[pb.name]
+            ossos.append(item)
+        if not any("c" in o for o in ossos):
+            return None  # sem malha de peça nenhuma: o site usa o rig padrão
+        return {"formato": "rig/1", "ossos": ossos}
+    except Exception:
+        return None
+    finally:
+        ao.data.pose_position = pose_pos
+        scene.frame_set(frame)
+        context.view_layer.update()
+
+
 def _delivery_validation(context):
-    """Roda o Validar Dança e devolve o resultado, pra ir junto na entrega."""
-    if _validation_target(context) is None:
+    """Roda o Validar Dança e devolve o resultado, pra ir junto na entrega.
+    Valida o rig que está sendo entregue (o do RBX Animations), mesmo que outro
+    objeto esteja selecionado."""
+    alvo = _rbx_armature(context)
+    if alvo is None or not any(n in alvo.pose.bones for n in R15_PARENT):
+        alvo = _validation_target(context)
+    if alvo is None:
         return {"rodou": False, "passou": False, "resumo": "sem armature para validar"}
     try:
-        bpy.ops.armflip.validate()
+        with context.temp_override(object=alvo, active_object=alvo):
+            bpy.ops.armflip.validate()
     except Exception as e:
         why = str(e).strip()
         if why.startswith("Error: "):
@@ -2043,6 +2131,9 @@ class ARMFLIP_OT_deliver(bpy.types.Operator):
             "blender": bpy.app.version_string,
             "bake": b64,
         }
+        rig = _rig_da_entrega(context, _rbx_armature(context))
+        if rig:
+            payload["rig3d"] = rig  # "rig" já é o nome do armature
         _dlv.update(state="SENDING", msg="Enviando %s..." % dance)
         threading.Thread(target=_delivery_thread, args=(prefs.endereco, dance, payload),
                          daemon=True).start()
