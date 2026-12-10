@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Armature Flip & Reset",
     "author": "caio",
-    "version": (1, 6, 0),
+    "version": (1, 7, 0),
     "blender": (4, 4, 0),
     "location": "View3D > Barra lateral (N) > Flip Tool",
     "description": "1 clique: gira o 'Armature' 180 no Z global, copia a animação para o 'armature' (Rokoko retarget) e finaliza o loop. Compatível com Blender 4.4 e 5.0",
@@ -1769,11 +1769,14 @@ def _draw_update(layout):
 
 
 # ---------------------------------------------------------------------------
-# Entrega: bake do RBX Animations -> repositorio privado no GitHub
-# Cada danca vira dancas/<quem entregou>/<nome da danca>.json, com o bake (o
-# mesmo texto que o botao Bake poe no clipboard) e os dados da entrega.
-# Reenviar com o mesmo nome cria uma revisao nova no historico do Git.
-# O token fica nas preferencias do addon de cada pessoa, nunca neste arquivo.
+# Entrega: bake do RBX Animations -> servidor de entregas do dono
+# O plugin so ENVIA: manda o bake (o mesmo texto que o botao Bake poe no
+# clipboard) com o nome da danca e de quem entregou. Quem envia nao precisa de
+# conta, token nem configuracao. O servidor guarda cada danca no repositorio
+# privado, em dancas/<quem entregou>/<nome da danca>.json; reenviar com o mesmo
+# nome cria uma revisao nova no historico.
+# O endereco do servidor fica no arquivo entrega.json do repositorio do plugin,
+# pra poder mudar sem lancar versao nova.
 # ---------------------------------------------------------------------------
 import re
 import time
@@ -1782,11 +1785,10 @@ import base64
 import urllib.error
 import urllib.parse
 
-DELIVERY_REPO = "flobodo/emotes-entregas"
-DELIVERY_DIR = "dancas"
 DELIVERY_FORMAT = "fliptool-entrega/1"
-# FLIPTOOL_DELIVERY_API troca o servidor (usado nos testes com servidor local)
-DELIVERY_API = os.environ.get("FLIPTOOL_DELIVERY_API", "https://api.github.com")
+DELIVERY_CONFIG_URL = "https://raw.githubusercontent.com/%s/main/entrega.json" % UPDATE_REPO
+# FLIPTOOL_DELIVERY_URL aponta direto pro servidor (usado nos testes com servidor local)
+DELIVERY_URL_ENV = os.environ.get("FLIPTOOL_DELIVERY_URL", "")
 RBX_ADDON = "roblox_animations_importer_exporter"
 
 _dlv = {"state": "IDLE", "msg": ""}
@@ -1804,27 +1806,21 @@ class ARMFLIP_Prefs(bpy.types.AddonPreferences):
         name="Seu nome",
         description="Quem está entregando a dança. Vai junto no arquivo, só para catalogar",
         default="", update=_mark_prefs_dirty)
-    gh_repo: bpy.props.StringProperty(
-        name="Repositório",
-        description="Repositório do GitHub que recebe as danças, no formato dono/nome",
-        default=DELIVERY_REPO, update=_mark_prefs_dirty)
-    gh_token: bpy.props.StringProperty(
-        name="Token",
-        description="Token do GitHub com permissão de escrita no repositório das danças",
-        default="", subtype='PASSWORD', update=_mark_prefs_dirty)
+    endereco: bpy.props.StringProperty(
+        name="Endereço de entrega",
+        description="Deixe vazio: o plugin descobre sozinho. Só preencha se o dono pedir",
+        default="", update=_mark_prefs_dirty)
 
     def draw(self, context):
         col = self.layout.column()
         col.prop(self, "entregador")
-        col.prop(self, "gh_repo")
-        col.prop(self, "gh_token")
+        col.prop(self, "endereco")
 
 
 class ARMFLIP_Delivery(bpy.types.PropertyGroup):
     dance_name: bpy.props.StringProperty(
         name="Dança",
         description="Nome da dança. Vazio: usa o nome da action")
-    show_cfg: bpy.props.BoolProperty(name="Configurar envio", default=False)
 
 
 def _prefs(context):
@@ -1937,63 +1933,55 @@ def _delivery_validation(context):
     return {"rodou": True, "passou": bool(st.passed), "resumo": st.summary, "alvo": st.target}
 
 
-def _gh_request(method, url, token, body=None, timeout=30):
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method, headers={
-        "User-Agent": "FlipTool-Blender-Entrega",
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "Authorization": "Bearer " + token,
-    })
-    if data is not None:
-        req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read() or b"{}")
+def _delivery_url(override):
+    """Endereco do servidor de entregas. Levanta ValueError com a mensagem do painel."""
+    url = (override or DELIVERY_URL_ENV).strip()
+    if not url:
+        try:
+            cfg = json.loads(_http_get(DELIVERY_CONFIG_URL, 12))
+        except Exception:
+            raise ValueError("Não deu pra achar o servidor de entrega. Confira a internet")
+        url = str(cfg.get("url") or "").strip() if isinstance(cfg, dict) else ""
+    if not url:
+        raise ValueError("A entrega ainda não foi ligada pelo dono. Tente mais tarde")
+    parts = urllib.parse.urlsplit(url)
+    local = parts.hostname in ("127.0.0.1", "localhost")
+    if parts.scheme != "https" and not (parts.scheme == "http" and local):
+        raise ValueError("Endereço de entrega inválido")
+    return url
 
 
-def _gh_error(err, repo):
-    if err.code == 401:
-        return "Token recusado pelo GitHub. Confira o token em 'Configurar envio'"
-    if err.code in (403, 404):
-        return "Sem acesso ao repositório %s. Confira o nome e se o token pode escrever nele" % repo
-    if err.code == 409:
-        return "Outra entrega com este nome entrou agora. Envie de novo"
-    return "GitHub respondeu erro %d" % err.code
-
-
-def _delivery_path(person, dance):
-    parts = (DELIVERY_DIR, person, dance + ".json")
-    return "/".join(urllib.parse.quote(p, safe="") for p in parts)
-
-
-def _send_delivery(repo, token, person, dance, payload):
-    """Grava a entrega no repositorio. Devolve True se ja existia (revisao nova).
+def _send_delivery(override, payload):
+    """Manda a entrega pro servidor. Devolve True se ja existia (revisao nova).
     Levanta ValueError com a mensagem que vai pro painel."""
-    url = "%s/repos/%s/contents/%s" % (DELIVERY_API, repo, _delivery_path(person, dance))
-    sha = None
+    url = _delivery_url(override)
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method="POST", headers={
+        "User-Agent": "FlipTool-Blender-Entrega",
+        "Content-Type": "application/json; charset=utf-8",
+    })
     try:
-        sha = _gh_request("GET", url, token, timeout=15).get("sha")
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            out = json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as e:
-        # 404 = danca nova (ou repositorio sem acesso: ai o PUT abaixo avisa)
-        if e.code != 404:
-            raise ValueError(_gh_error(e, repo))
-    text = json.dumps(payload, ensure_ascii=False, indent=1)
-    body = {
-        "message": "Entrega: %s (%s)" % (dance, person),
-        "content": base64.b64encode(text.encode("utf-8")).decode("ascii"),
-    }
-    if sha:
-        body["sha"] = sha
-    try:
-        _gh_request("PUT", url, token, body, timeout=90)
-    except urllib.error.HTTPError as e:
-        raise ValueError(_gh_error(e, repo))
-    return bool(sha)
+        why = ""
+        try:
+            why = str(json.loads(e.read() or b"{}").get("erro") or "")
+        except Exception:
+            pass
+        raise ValueError(why or "Servidor de entrega respondeu erro %d" % e.code)
+    except (urllib.error.URLError, OSError):
+        raise ValueError("Servidor de entrega fora do ar. Tente de novo mais tarde")
+    except ValueError:
+        raise ValueError("Servidor de entrega respondeu algo estranho. Avise o dono")
+    if not isinstance(out, dict) or not out.get("ok"):
+        raise ValueError(str((out or {}).get("erro") or "") or "Servidor não confirmou a entrega")
+    return bool(out.get("revisao"))
 
 
-def _delivery_thread(repo, token, person, dance, payload):
+def _delivery_thread(override, dance, payload):
     try:
-        again = _send_delivery(repo, token, person, dance, payload)
+        again = _send_delivery(override, payload)
         _dlv.update(state="DONE", msg="Enviado: %s%s" % (dance, " (revisão nova)" if again else ""))
     except ValueError as e:
         _dlv.update(state="ERROR", msg=str(e))
@@ -2008,9 +1996,9 @@ def _watch_delivery():
 
 class ARMFLIP_OT_deliver(bpy.types.Operator):
     bl_idname = "armflip.deliver"
-    bl_label = "Enviar dança pro GitHub"
-    bl_description = ("Faz o bake do RBX Animations e guarda a dança no GitHub, com o seu nome "
-                      "e o nome da dança. O bake também fica no clipboard")
+    bl_label = "Enviar dança"
+    bl_description = ("Faz o bake do RBX Animations e entrega a dança pro dono, com o seu nome e o "
+                      "nome da dança. Não precisa de conta nem de token. O bake também fica no clipboard")
 
     @classmethod
     def poll(cls, context):
@@ -2028,12 +2016,6 @@ class ARMFLIP_OT_deliver(bpy.types.Operator):
         person = _safe_name(prefs.entregador)
         if not person:
             return self._fail("Escreva o seu nome antes de enviar")
-        repo = prefs.gh_repo.strip().strip("/")
-        if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
-            return self._fail("Repositório tem que ser dono/nome. Veja em 'Configurar envio'")
-        token = prefs.gh_token.strip()
-        if not token:
-            return self._fail("Falta o token do GitHub. Cole em 'Configurar envio'")
         if not getattr(bpy.app, "online_access", True):
             return self._fail("Ligue 'Allow Online Access' em Preferences > System")
         dance = _safe_name(context.scene.armflip_dlv.dance_name) or _default_dance_name(context)
@@ -2062,7 +2044,7 @@ class ARMFLIP_OT_deliver(bpy.types.Operator):
             "bake": b64,
         }
         _dlv.update(state="SENDING", msg="Enviando %s..." % dance)
-        threading.Thread(target=_delivery_thread, args=(repo, token, person, dance, payload),
+        threading.Thread(target=_delivery_thread, args=(prefs.endereco, dance, payload),
                          daemon=True).start()
         if not bpy.app.timers.is_registered(_watch_delivery):
             bpy.app.timers.register(_watch_delivery, first_interval=0.3)
@@ -2073,7 +2055,7 @@ class ARMFLIP_OT_deliver(bpy.types.Operator):
 
 def _draw_delivery(layout, context):
     box = layout.box()
-    box.label(text="Entrega (GitHub)", icon='EXPORT')
+    box.label(text="Entrega", icon='EXPORT')
     prefs = _prefs(context)
     if prefs is None:
         box.label(text="Instale o Flip Tool como addon para enviar", icon='ERROR')
@@ -2096,15 +2078,6 @@ def _draw_delivery(layout, context):
         line.alert = state == "ERROR"
         icon = {'SENDING': 'SORTTIME', 'DONE': 'CHECKMARK', 'ERROR': 'ERROR'}.get(state, 'INFO')
         line.label(text=_dlv["msg"][:90], icon=icon)
-
-    head = box.row()
-    head.prop(dlv, "show_cfg", icon='TRIA_DOWN' if dlv.show_cfg else 'TRIA_RIGHT', emboss=False)
-    if dlv.show_cfg:
-        cfg = box.column(align=True)
-        cfg.prop(prefs, "gh_repo")
-        cfg.prop(prefs, "gh_token")
-        if not prefs.gh_token:
-            box.label(text="Cole o token que o dono do repositório passou")
 
 
 classes = (ARMFLIP_ValRow, ARMFLIP_ValSettings,
