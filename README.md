@@ -12,7 +12,7 @@ Plugin de animação para Roblox no Blender 4.4 e 5.0.
 
 1. No painel do RBX Animations, escolha o rig (o mesmo de quando você usa o Bake).
 2. No Flip Tool, em **Entrega**, escreva **Seu nome**. Fica salvo para as próximas vezes.
-3. Escreva o nome da dança. Se deixar vazio, vai o nome da action.
+3. O nome da dança é o nome do arquivo `.blend`. Só escreva no campo se quiser outro nome.
 4. Clique em **Enviar dança**. O painel avisa quando chegou.
 
 Enviar de novo com o mesmo nome guarda uma revisão nova, sem apagar a anterior. O bake também fica no clipboard, como no botão Bake.

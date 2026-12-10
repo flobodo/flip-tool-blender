@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Armature Flip & Reset",
     "author": "caio",
-    "version": (1, 8, 0),
+    "version": (1, 8, 1),
     "blender": (4, 4, 0),
     "location": "View3D > Barra lateral (N) > Flip Tool",
     "description": "1 clique: gira o 'Armature' 180 no Z global, copia a animação para o 'armature' (Rokoko retarget) e finaliza o loop. Compatível com Blender 4.4 e 5.0",
@@ -1820,7 +1820,7 @@ class ARMFLIP_Prefs(bpy.types.AddonPreferences):
 class ARMFLIP_Delivery(bpy.types.PropertyGroup):
     dance_name: bpy.props.StringProperty(
         name="Dança",
-        description="Nome da dança. Vazio: usa o nome da action")
+        description="Nome da dança. Vazio: usa o nome do arquivo .blend")
 
 
 def _prefs(context):
@@ -1848,12 +1848,17 @@ def _action_name(ob):
 
 
 def _default_dance_name(context):
+    """Nome da dança quando o campo fica vazio: o nome do arquivo .blend, que é onde
+    o animador sempre põe o nome da dança. Arquivo ainda não salvo: nome da action."""
+    path = bpy.data.filepath
+    name = _safe_name(os.path.splitext(os.path.basename(path))[0]) if path else ""
+    if name:
+        return name
     for ob in (_rbx_armature(context), _validation_target(context)):
         name = _safe_name(_action_name(ob))
         if name:
             return name
-    path = bpy.data.filepath
-    return _safe_name(os.path.splitext(os.path.basename(path))[0]) if path else ""
+    return ""
 
 
 def _rbx_module():
@@ -2156,8 +2161,11 @@ def _draw_delivery(layout, context):
     col = box.column(align=True)
     col.prop(prefs, "entregador", icon='USER')
     col.prop(dlv, "dance_name", icon='ACTION')
-    if not dlv.dance_name.strip():
-        box.label(text="Vai como: %s" % (_default_dance_name(context) or "(sem nome)"))
+    # sempre mostra o nome que vai ser enviado: campo preenchido vence o nome do arquivo,
+    # e um nome antigo esquecido no campo fica visível antes de enviar
+    final = _safe_name(dlv.dance_name) or _default_dance_name(context)
+    origem = "campo acima" if _safe_name(dlv.dance_name) else "nome do arquivo"
+    box.label(text="Vai como: %s  (%s)" % (final or "(sem nome)", origem))
 
     row = box.row()
     row.scale_y = 1.4
