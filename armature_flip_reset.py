@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Armature Flip & Reset",
     "author": "caio",
-    "version": (1, 8, 1),
+    "version": (1, 8, 2),
     "blender": (4, 4, 0),
     "location": "View3D > Barra lateral (N) > Flip Tool",
     "description": "1 clique: gira o 'Armature' 180 no Z global, copia a animação para o 'armature' (Rokoko retarget) e finaliza o loop. Compatível com Blender 4.4 e 5.0",
@@ -1951,7 +1951,9 @@ def _rig_da_entrega(context, ao):
     ident = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1]
     scene = context.scene
     frame = scene.frame_current
-    pose_pos = ao.data.pose_position
+    # as malhas das peças podem seguir outro armature (o de controle): no repouso, todos
+    armaduras = [o for o in bpy.data.objects if o.type == 'ARMATURE']
+    pose_pos = {o.name: o.data.pose_position for o in armaduras}
     try:
         base = {pb.name: back @ (mat(pb.bone["transform"]) @ mat(pb.bone["transform1"]))
                 for pb in ao.pose.bones if m6(pb)}
@@ -1964,7 +1966,8 @@ def _rig_da_entrega(context, ao):
         fixo = ser.serialize_animation_state(ev, back, {})
 
         # caixa de cada peça, medida no repouso contra a posição real do osso
-        ao.data.pose_position = 'REST'
+        for o in armaduras:
+            o.data.pose_position = 'REST'
         context.view_layer.update()
         caixa = {}
         for o in bpy.data.objects:
@@ -2000,7 +2003,8 @@ def _rig_da_entrega(context, ao):
     except Exception:
         return None
     finally:
-        ao.data.pose_position = pose_pos
+        for o in armaduras:
+            o.data.pose_position = pose_pos.get(o.name, 'POSE')
         scene.frame_set(frame)
         context.view_layer.update()
 
