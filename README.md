@@ -10,14 +10,16 @@ Plugin de animação para Roblox no Blender 4.4 e 5.0.
 
 ## Entregar uma dança
 
-1. No painel do RBX Animations, escolha o rig (o mesmo de quando você usa o Bake).
+1. No painel do RBX Animations, escolha o rig (o mesmo de quando você usa o Bake). Se o campo ficar vazio (acontece quando um armature é apagado ou importado depois da escolha), o Flip Tool usa o rig selecionado ou o único rig R15 da cena e avisa qual usou.
 2. No Flip Tool, em **Entrega**, escreva **Seu nome**. Fica salvo para as próximas vezes.
 3. O nome da dança é o nome do arquivo `.blend`. Só escreva no campo se quiser outro nome.
 4. Clique em **Enviar dança**. O painel avisa quando chegou.
 
-Enviar de novo com o mesmo nome guarda uma revisão nova, sem apagar a anterior. O bake também fica no clipboard, como no botão Bake.
+**Dança já enviada:** o painel mostra **Já enviada** com a data e apaga o botão de enviar. Se precisar mandar uma versão corrigida, clique em **Reenviar para atualizar** e confirme: a nova troca a que está lá (a anterior fica no histórico). Se o mesmo arquivo `.blend` já foi enviado com outro nome, o painel avisa e oferece **Usar o nome já enviado**, para não ficar a mesma dança em dobro.
 
-O plugin só envia: ele não lê nem lista as danças de ninguém. O endereço de entrega vem do arquivo `entrega.json` deste repositório.
+O bake também fica no clipboard, como no botão Bake.
+
+O plugin só envia: ele não lê nem baixa as danças de ninguém. A única pergunta que ele faz ao servidor é se você (o nome do campo **Seu nome**) já entregou aquela dança. O endereço de entrega vem do arquivo `entrega.json` deste repositório.
 
 ## Instalar
 

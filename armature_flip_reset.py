@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Armature Flip & Reset",
     "author": "caio",
-    "version": (1, 9, 0),
+    "version": (1, 10, 0),
     "blender": (4, 4, 0),
     "location": "View3D > Barra lateral (N) > Flip Tool",
     "description": "1 clique: gira o 'Armature' 180 no Z global, copia a animação para o 'armature' (Rokoko retarget) e finaliza o loop. Compatível com Blender 4.4 e 5.0",
@@ -1869,7 +1869,8 @@ def _draw_update(layout):
 # clipboard) com o nome da danca e de quem entregou. Quem envia nao precisa de
 # conta, token nem configuracao. O servidor guarda cada danca no repositorio
 # privado, em dancas/<quem entregou>/<nome da danca>.json; reenviar com o mesmo
-# nome cria uma revisao nova no historico.
+# nome troca a que esta la (a antiga fica no historico). Antes de reenviar o painel
+# avisa que a danca ja foi enviada e pede confirmacao.
 # O endereco do servidor fica no arquivo entrega.json do repositorio do plugin,
 # pra poder mudar sem lancar versao nova.
 # ---------------------------------------------------------------------------
@@ -1964,12 +1965,69 @@ def _safe_name(text):
     return re.sub(r"\s+", " ", text).strip().strip(".")[:80]
 
 
-def _rbx_armature(context):
-    """Rig escolhido no painel do RBX Animations."""
-    settings = getattr(context.scene, "rbx_anim_settings", None)
-    name = getattr(settings, "rbx_anim_armature", "") if settings else ""
-    ob = bpy.data.objects.get(name) if name else None
+def _find_armature(context, name):
+    """Armature pelo nome: primeiro na cena, depois em bpy.data (inclui linkado)."""
+    if not name:
+        return None
+    scene_objs = getattr(context.scene, "objects", None)
+    ob = scene_objs.get(name) if scene_objs is not None else None
+    if ob is None:
+        ob = bpy.data.objects.get(name)
+    if ob is None:
+        ob = next((o for o in bpy.data.objects if o.name == name), None)
     return ob if ob is not None and ob.type == 'ARMATURE' else None
+
+
+def _is_r15_rig(ob):
+    return ob is not None and ob.type == 'ARMATURE' and any(n in ob.pose.bones for n in R15_PARENT)
+
+
+def _rbx_rig(context):
+    """Rig que vai no bake. Devolve (objeto, origem, motivo).
+    origem: 'painel' (escolhido no RBX Animations) ou 'auto' (achado pelo Flip Tool).
+    motivo: por que o painel não deu um rig (vazio se deu)."""
+    scene = context.scene
+    # 2.x/3.x: scene.rbx_anim_settings.rbx_anim_armature
+    # 1.x (antigo): scene.rbx_anim_armature direto na cena
+    # bem antigo (Rbx Animations de arquivo único): sem escolha, sempre o objeto "__Rig"
+    settings = getattr(scene, "rbx_anim_settings", None)
+    holder = settings if settings is not None else \
+        (scene if hasattr(scene, "rbx_anim_armature") else None)
+    if holder is not None:
+        try:
+            name = holder.rbx_anim_armature
+        except Exception:
+            name = ""
+        ob = _find_armature(context, name)
+        if ob is not None:
+            return ob, "painel", ""
+        motivo = ("o rig '%s' do painel não existe mais" % name) if name else \
+            "o campo de rig do RBX Animations está vazio"
+    elif hasattr(bpy.types, "OBJECT_OT_rbxanims_bake"):
+        ob = _find_armature(context, "__Rig")
+        if ob is not None:
+            return ob, "painel", ""
+        motivo = "RBX Animations antigo sem rig '__Rig'"
+    else:
+        motivo = "o RBX Animations não está ativo neste Blender"
+    # Plano B: o enum do RBX Animations guarda a posição na lista, não o nome; se um
+    # armature foi apagado ou importado depois da escolha, a leitura volta vazia mesmo com
+    # o painel parecendo certo. Usa o armature ativo; senão o único rig R15 da cena.
+    ob = context.object
+    if _is_r15_rig(ob):
+        return ob, "auto", motivo
+    rigs = [o for o in context.scene.objects if _is_r15_rig(o)]
+    if len(rigs) == 1:
+        return rigs[0], "auto", motivo
+    ob = _find_armature(context, TARGET_ARMATURE_NAME)
+    if _is_r15_rig(ob):
+        return ob, "auto", motivo
+    return None, "", motivo
+
+
+def _rbx_armature(context):
+    """Rig escolhido no painel do RBX Animations (ou achado pelo plano B)."""
+    return _rbx_rig(context)[0]
 
 
 def _action_name(ob):
@@ -2007,12 +2065,27 @@ def _rbx_module():
 def _bake(context):
     """Faz o mesmo bake do botao do RBX Animations.
     Devolve (texto_base64, info) ou (None, mensagem de erro)."""
-    ao = _rbx_armature(context)
+    ao, origem, motivo = _rbx_rig(context)
+    mod = _rbx_module()
+    if mod is None and not hasattr(bpy.types, "OBJECT_OT_rbxanims_bake"):
+        return None, "Addon RBX Animations (Roblox Animations) não está ativo"
     if ao is None:
-        return None, "Escolha o rig no painel do RBX Animations antes de enviar"
+        return None, ("Não achei o rig: %s. Selecione o rig (clique nele) e envie de novo"
+                      % motivo)
+    if origem == "auto":
+        # o botão Bake do RBX Animations lê o rig do painel: deixa o painel apontando pro
+        # mesmo rig (2.x/3.x no PropertyGroup, 1.x direto na cena)
+        scene = context.scene
+        holder = getattr(scene, "rbx_anim_settings", None)
+        if holder is None and hasattr(scene, "rbx_anim_armature"):
+            holder = scene
+        try:
+            if holder is not None:
+                holder.rbx_anim_armature = ao.name
+        except Exception:
+            pass
 
     wm = context.window_manager
-    mod = _rbx_module()
     if mod is not None and hasattr(mod, "serialize"):
         try:
             if hasattr(mod, "get_scene_fps") and hasattr(mod, "set_scene_fps"):
@@ -2034,6 +2107,8 @@ def _bake(context):
             wm.clipboard = ""
             bpy.ops.object.rbxanims_bake()
             b64 = wm.clipboard
+            if not b64:
+                return None, "Bake falhou: o RBX Animations não deixou a animação no clipboard"
             serialized = json.loads(zlib.decompress(base64.b64decode(b64)))
         except Exception as e:
             return None, "Bake falhou: %s" % e
@@ -2049,6 +2124,8 @@ def _bake(context):
         "fps": round(scene.render.fps / scene.render.fps_base, 3),
         "rig": ao.name,
         "action": _action_name(ao) or _action_name(_validation_target(context)),
+        "rig_origem": origem,
+        "rig_motivo": motivo,
     }
     return b64, info
 
@@ -2056,17 +2133,20 @@ def _bake(context):
 def _rig_da_entrega(context, ao):
     """Medidas do rig para o site tocar a dança em 3D num boneco de blocos:
     ossos Motor6D, quem é pai de quem, posição de repouso, a transformação fixa
-    de quem não é animado e a caixa de cada peça. Devolve None se não der."""
+    de quem não é animado e a caixa de cada peça.
+    Devolve (rig, motivo). rig é None se não deu nem para ler o esqueleto; motivo diz
+    o que faltou (vazio quando veio completo). Sem as caixas o esqueleto vai mesmo assim:
+    o site completa com as caixas do boneco padrão."""
     mod = _rbx_module()
-    if mod is None:
-        return None
+    if mod is None or ao is None:
+        return None, "RBX Animations sem o módulo de bake"
     try:
         import importlib
         from mathutils import Matrix, Vector
         ser = importlib.import_module(mod.__name__.rsplit(".operators", 1)[0] + ".animation.serialization")
         back = ser.get_transform_to_blender().inverted()
-    except Exception:
-        return None
+    except Exception as e:
+        return None, "RBX Animations sem serialization: %s" % e
 
     def mat(v):
         if isinstance(v, Matrix):
@@ -2084,35 +2164,83 @@ def _rig_da_entrega(context, ao):
     # as malhas das peças podem seguir outro armature (o de controle): no repouso, todos
     armaduras = [o for o in bpy.data.objects if o.type == 'ARMATURE']
     pose_pos = {o.name: o.data.pose_position for o in armaduras}
+    motivos = []
     try:
         base = {pb.name: back @ (mat(pb.bone["transform"]) @ mat(pb.bone["transform1"]))
                 for pb in ao.pose.bones if m6(pb)}
         if not base:
-            return None
+            return None, "o rig '%s' não tem osso Motor6D" % ao.name
 
         # transformação de cada osso no primeiro frame: é o que vale para quem não vem na animação
-        scene.frame_set(scene.frame_start)
-        ev = ao.evaluated_get(context.evaluated_depsgraph_get())
-        fixo = ser.serialize_animation_state(ev, back, {})
+        fixo = {}
+        try:
+            scene.frame_set(scene.frame_start)
+            ev = ao.evaluated_get(context.evaluated_depsgraph_get())
+            fixo = ser.serialize_animation_state(ev, back, {}) or {}
+        except Exception as e:
+            motivos.append("sem a pose fixa (%s)" % e)
 
         # caixa de cada peça, medida no repouso contra a posição real do osso
         for o in armaduras:
             o.data.pose_position = 'REST'
         context.view_layer.update()
+
+        def inv_de(nome):
+            pb = ao.pose.bones[nome]
+            return (back @ (pb.matrix @ mat(pb.bone["nicetransform"]).inverted())).inverted() @ back
+
         caixa = {}
-        for o in bpy.data.objects:
-            if o.type != 'MESH':
-                continue
-            dono = o.parent_bone if (o.parent == ao and o.parent_type == 'BONE') else ""
-            if not dono and o.name.endswith("_rig"):
-                dono = o.name[:-4]
-            if dono not in base or dono in caixa:
-                continue
-            pb = ao.pose.bones[dono]
-            inv = (back @ (pb.matrix @ mat(pb.bone["nicetransform"]).inverted())).inverted() @ back
-            cs = [inv @ (o.matrix_world @ Vector(c)) for c in o.bound_box]
-            caixa[dono] = [[round(min(c[i] for c in cs), 5) for i in range(3)],
-                           [round(max(c[i] for c in cs), 5) for i in range(3)]]
+        malhas = [o for o in bpy.data.objects if o.type == 'MESH']
+        try:
+            # 1) uma malha por peça: filha do osso, ou com o nome da peça
+            for o in malhas:
+                dono = o.parent_bone if (o.parent == ao and o.parent_type == 'BONE') else ""
+                if not dono and o.name.endswith("_rig"):
+                    dono = o.name[:-4]
+                if not dono and o.name in base:
+                    dono = o.name
+                if dono not in base or dono in caixa:
+                    continue
+                inv = inv_de(dono)
+                cs = [inv @ (o.matrix_world @ Vector(c)) for c in o.bound_box]
+                caixa[dono] = [[round(min(c[i] for c in cs), 5) for i in range(3)],
+                               [round(max(c[i] for c in cs), 5) for i in range(3)]]
+            # 2) malha com pele (grupos de vértices com o nome dos ossos): a caixa de cada peça
+            #    sai dos vértices em que aquele osso pesa mais
+            soltas = {}
+            for o in malhas:
+                if not o.vertex_groups or len(o.data.vertices) > 300000:
+                    continue
+                grupos = {g.index: g.name for g in o.vertex_groups
+                          if g.name in base and g.name not in caixa}
+                if not grupos:
+                    continue
+                if not (o.parent in armaduras or any(
+                        m.type == 'ARMATURE' and m.object in armaduras for m in o.modifiers)):
+                    continue
+                invs = {n: inv_de(n) for n in set(grupos.values())}
+                mw = o.matrix_world
+                for v in o.data.vertices:
+                    dono, peso = None, 0.0
+                    for ge in v.groups:
+                        if ge.weight > peso and ge.group in grupos:
+                            dono, peso = grupos[ge.group], ge.weight
+                    if dono is None:
+                        continue
+                    p = invs[dono] @ (mw @ v.co)
+                    lim = soltas.get(dono)
+                    if lim is None:
+                        soltas[dono] = [[p[0], p[1], p[2]], [p[0], p[1], p[2]]]
+                    else:
+                        for i in range(3):
+                            if p[i] < lim[0][i]:
+                                lim[0][i] = p[i]
+                            if p[i] > lim[1][i]:
+                                lim[1][i] = p[i]
+            for dono, lim in soltas.items():
+                caixa[dono] = [[round(x, 5) for x in lim[0]], [round(x, 5) for x in lim[1]]]
+        except Exception as e:
+            motivos.append("erro medindo as peças (%s)" % e)
 
         ossos = []
         for pb in ao.pose.bones:
@@ -2127,11 +2255,12 @@ def _rig_da_entrega(context, ao):
             if pb.name in caixa:
                 item["c"] = caixa[pb.name]
             ossos.append(item)
-        if not any("c" in o for o in ossos):
-            return None  # sem malha de peça nenhuma: o site usa o rig padrão
-        return {"formato": "rig/1", "ossos": ossos}
-    except Exception:
-        return None
+        if not caixa:
+            motivos.append("nenhuma malha de peça achada no rig '%s' (%d malhas no arquivo)"
+                           % (ao.name, len(malhas)))
+        return {"formato": "rig/1", "ossos": ossos}, "; ".join(motivos)
+    except Exception as e:
+        return None, "erro lendo o rig: %s" % e
     finally:
         for o in armaduras:
             o.data.pose_position = pose_pos.get(o.name, 'POSE')
@@ -2209,10 +2338,199 @@ def _send_delivery(override, payload):
     return bool(out.get("revisao"))
 
 
-def _delivery_thread(override, dance, payload):
+# ---------------------------------------------------------------------------
+# "Já enviada": o painel avisa quando a dança (ou o mesmo arquivo .blend com outro
+# nome) já foi entregue, e reenviar passa a pedir confirmação. Duas fontes:
+#  - o servidor de entregas, que responde sim/não para o nome de quem envia + dança
+#    (vale também para o que saiu de outro computador);
+#  - a anotação deste computador (flip_tool_enviadas.json na pasta de config do
+#    Blender), usada quando o servidor não respondeu.
+# ---------------------------------------------------------------------------
+QUERY_FORMAT = "fliptool-consulta/1"
+# FLIPTOOL_SENT_FILE troca o arquivo da anotação (usado nos testes)
+SENT_FILE_ENV = os.environ.get("FLIPTOOL_SENT_FILE", "")
+SENT_TTL = 120.0    # resposta do servidor vale por 2 minutos
+SENT_RETRY = 45.0   # sem resposta: tenta de novo depois disto
+
+_sent = {"local": None, "srv": {}, "want": None, "busy": False, "dirty": False, "url": {}}
+
+
+def _sent_path():
+    if SENT_FILE_ENV:
+        return SENT_FILE_ENV
+    try:
+        base = bpy.utils.user_resource('CONFIG')
+    except Exception:
+        base = ""
+    return os.path.join(base, "flip_tool_enviadas.json") if base else ""
+
+
+def _sent_load():
+    if _sent["local"] is None:
+        itens = []
+        try:
+            with open(_sent_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            itens = [i for i in data.get("itens", []) if isinstance(i, dict)]
+        except Exception:
+            pass
+        _sent["local"] = itens
+    return _sent["local"]
+
+
+def _sent_record(path, person, dance, blend_path, when):
+    """Anota neste computador que a dança saiu daqui. Roda na thread do envio: não usa o bpy."""
+    itens = [i for i in _sent_load() if not (i.get("pessoa") == person and i.get("danca") == dance)]
+    itens.append({"pessoa": person, "danca": dance, "arquivo": blend_path or "", "em": when})
+    del itens[:-3000]
+    _sent["local"] = itens
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = path + ".novo"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"v": 1, "itens": itens}, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        pass  # sem a anotação o servidor ainda responde
+
+
+def _sent_key(person, dance, blend_path):
+    return (person, dance, os.path.basename(blend_path or ""))
+
+
+def _same_file(a, b):
+    return bool(a) and bool(b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _sent_state(person, dance, blend_path):
+    """O que se sabe desta dança. None: não foi enviada. Senão um dict:
+    quando (data ISO ou ""), danca (nome com que foi), mesmo_nome, onde ('site' ou 'aqui')."""
+    if not person or not dance:
+        return None
+    srv = _sent["srv"].get(_sent_key(person, dance, blend_path))
+    if srv is not None and srv.get("existe") is not None:
+        if srv["existe"]:
+            return {"quando": srv.get("em", ""), "danca": dance, "mesmo_nome": True, "onde": "site"}
+        outras = srv.get("outras") or []
+        if outras:
+            return {"quando": outras[0].get("em", ""), "danca": outras[0].get("danca", ""),
+                    "mesmo_nome": False, "onde": "site"}
+        return None  # o servidor respondeu que não tem: vale mais que a anotação daqui
+    outro = None
+    for i in reversed(_sent_load()):
+        if i.get("pessoa") != person:
+            continue
+        if i.get("danca") == dance:
+            return {"quando": str(i.get("em") or ""), "danca": dance, "mesmo_nome": True, "onde": "aqui"}
+        if outro is None and _same_file(str(i.get("arquivo") or ""), blend_path):
+            outro = {"quando": str(i.get("em") or ""), "danca": str(i.get("danca") or ""),
+                     "mesmo_nome": False, "onde": "aqui"}
+    return outro
+
+
+def _fmt_when(iso):
+    """'2026-12-10T18:13:38Z' -> '10/12 às 15:13' no horário do computador; '' se não der."""
+    try:
+        import calendar
+        t = calendar.timegm(time.strptime(str(iso), "%Y-%m-%dT%H:%M:%SZ"))
+        lt = time.localtime(t)  # o strftime do Windows não aceita acento no formato
+        return "%s às %s" % (time.strftime("%d/%m", lt), time.strftime("%H:%M", lt))
+    except Exception:
+        return ""
+
+
+def _delivery_url_cached(override):
+    k = (override or "").strip()
+    got = _sent["url"].get(k)
+    if got and time.time() - got[1] < 600:
+        return got[0]
+    url = _delivery_url(override)
+    _sent["url"][k] = (url, time.time())
+    return url
+
+
+def _delivery_url_known(override):
+    k = (override or "").strip()
+    return bool(k or DELIVERY_URL_ENV or k in _sent["url"])
+
+
+def _sent_query(override, person, dance, blend_name, timeout):
+    """Pergunta ao servidor se a dança já está lá. existe None = não deu pra saber."""
+    out = {"t": time.time(), "existe": None, "em": "", "outras": []}
+    try:
+        url = _delivery_url_cached(override)
+        data = json.dumps({"formato": QUERY_FORMAT, "entregador": person, "danca": dance,
+                           "arquivo_blend": blend_name}, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(url, data=data, method="POST", headers={
+            "User-Agent": "FlipTool-Blender-Entrega",
+            "Content-Type": "application/json; charset=utf-8",
+        })
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            ans = json.loads(resp.read() or b"{}")
+        if isinstance(ans, dict) and ans.get("ok") and isinstance(ans.get("existe"), bool):
+            out["existe"] = ans["existe"]
+            out["em"] = str(ans.get("recebido_em") or "")
+            out["outras"] = [{"danca": str(o.get("danca") or ""), "em": str(o.get("recebido_em") or "")}
+                             for o in (ans.get("outras") or [])
+                             if isinstance(o, dict) and o.get("danca")][:3]
+    except Exception:
+        pass  # sem internet, servidor antigo ou fora do ar: fica sem saber
+    return out
+
+
+def _sent_thread(key, override):
+    try:
+        _sent["srv"][key] = _sent_query(override, key[0], key[1], key[2], 8)
+        if len(_sent["srv"]) > 400:
+            for k in sorted(_sent["srv"], key=lambda k: _sent["srv"][k]["t"])[:200]:
+                _sent["srv"].pop(k, None)
+    finally:
+        _sent["busy"] = False
+        _sent["dirty"] = True
+
+
+def _sent_tick():
+    """Timer: confere no servidor a dança que o painel está mostrando agora."""
+    if _sent["dirty"]:
+        _sent["dirty"] = False
+        _redraw_panels()
+    want = _sent["want"]
+    if want and not _sent["busy"] and time.time() - want[2] < 30 \
+            and getattr(bpy.app, "online_access", True):
+        key, override = want[0], want[1]
+        got = _sent["srv"].get(key)
+        if got is None or time.time() - got["t"] > (SENT_TTL if got.get("existe") is not None else SENT_RETRY):
+            _sent["busy"] = True
+            threading.Thread(target=_sent_thread, args=(key, override), daemon=True).start()
+    return 1.5
+
+
+def _sent_now(override, person, dance, blend_path):
+    """Estado na hora do clique: espera a conferência que já está rodando (até 3 s) ou
+    pergunta na hora, quando o endereço do servidor já é conhecido."""
+    key = _sent_key(person, dance, blend_path)
+    got = _sent["srv"].get(key)
+    if (got is None or got.get("existe") is None) and getattr(bpy.app, "online_access", True):
+        if _sent["busy"]:
+            fim = time.time() + 3.0
+            while _sent["busy"] and time.time() < fim:
+                time.sleep(0.05)
+        elif _delivery_url_known(override):
+            _sent["srv"][key] = _sent_query(override, person, dance, key[2], 4)
+    return _sent_state(person, dance, blend_path)
+
+
+def _delivery_thread(override, dance, payload, sent_path, blend_path):
     try:
         again = _send_delivery(override, payload)
-        _dlv.update(state="DONE", msg="Enviado: %s%s" % (dance, " (revisão nova)" if again else ""))
+        person = payload["entregador"]
+        _sent_record(sent_path, person, dance, blend_path, payload["enviado_em"])
+        _sent["srv"][_sent_key(person, dance, blend_path)] = {
+            "t": time.time(), "existe": True, "em": payload["enviado_em"], "outras": []}
+        _dlv.update(state="DONE", msg="Enviado: %s%s"
+                    % (dance, " (atualizou a que já estava lá)" if again else ""))
     except ValueError as e:
         _dlv.update(state="ERROR", msg=str(e))
     except Exception as e:  # sem internet, tempo esgotado etc.
@@ -2228,11 +2546,48 @@ class ARMFLIP_OT_deliver(bpy.types.Operator):
     bl_idname = "armflip.deliver"
     bl_label = "Enviar dança"
     bl_description = ("Faz o bake do RBX Animations e entrega a dança pro dono, com o seu nome e o "
-                      "nome da dança. Não precisa de conta nem de token. O bake também fica no clipboard")
+                      "nome da dança. Não precisa de conta nem de token. O bake também fica no clipboard. "
+                      "Se a dança já foi enviada, pede confirmação antes de reenviar")
 
     @classmethod
     def poll(cls, context):
         return _dlv["state"] != "SENDING"
+
+    def invoke(self, context, event):
+        # dança que já está com o dono: só reenvia depois de a pessoa confirmar
+        prefs = _prefs(context)
+        person = _safe_name(prefs.entregador) if prefs is not None else ""
+        dance = _safe_name(context.scene.armflip_dlv.dance_name) or _default_dance_name(context)
+        self._ja = _sent_now(prefs.endereco, person, dance, bpy.data.filepath) \
+            if (person and dance) else None
+        if not self._ja:
+            return self.execute(context)
+        self._dance = dance
+        wm = context.window_manager
+        mesmo = self._ja.get("mesmo_nome")
+        try:  # título e texto do botão: Blender 4.1 em diante
+            return wm.invoke_props_dialog(
+                self, width=460,
+                title="Esta dança já foi enviada" if mesmo else "Este arquivo já foi enviado",
+                confirm_text="Reenviar e atualizar" if mesmo else "Enviar mesmo assim")
+        except TypeError:
+            return wm.invoke_props_dialog(self, width=460)
+
+    def draw(self, context):
+        ja = getattr(self, "_ja", None) or {}
+        dance = getattr(self, "_dance", "")
+        quando = _fmt_when(ja.get("quando", ""))
+        em = (" em %s" % quando) if quando else ""
+        col = self.layout.column()
+        if ja.get("mesmo_nome"):
+            col.label(text="Você já enviou \"%s\"%s." % (dance[:60], em), icon='INFO')
+            col.label(text="Ela já está com o dono: não precisa enviar de novo.")
+            col.label(text="Reenviar troca a que está lá pela versão de agora.")
+        else:
+            col.label(text="Este arquivo já foi enviado%s com outro nome:" % em, icon='ERROR')
+            col.label(text="      %s" % str(ja.get("danca", ""))[:70])
+            col.label(text="Enviar agora como \"%s\" deixa duas danças iguais lá." % dance[:50])
+            col.label(text="Para atualizar a que já está lá: cancele e clique em \"Usar o nome já enviado\".")
 
     def _fail(self, msg):
         _dlv.update(state="ERROR", msg=msg)
@@ -2273,16 +2628,38 @@ class ARMFLIP_OT_deliver(bpy.types.Operator):
             "blender": bpy.app.version_string,
             "bake": b64,
         }
-        rig = _rig_da_entrega(context, _rbx_armature(context))
+        rig, rig_motivo = _rig_da_entrega(context, _rbx_armature(context))
         if rig:
             payload["rig3d"] = rig  # "rig" já é o nome do armature
+        if rig_motivo:
+            payload["rig3d_motivo"] = rig_motivo[:160]  # o site mostra por que o 3D veio sem medidas
         _dlv.update(state="SENDING", msg="Enviando %s..." % dance)
-        threading.Thread(target=_delivery_thread, args=(prefs.endereco, dance, payload),
+        threading.Thread(target=_delivery_thread,
+                         args=(prefs.endereco, dance, payload, _sent_path(), bpy.data.filepath),
                          daemon=True).start()
         if not bpy.app.timers.is_registered(_watch_delivery):
             bpy.app.timers.register(_watch_delivery, first_interval=0.3)
+        if info.get("rig_origem") == "auto":
+            self.report({'WARNING'}, "Rig do painel do RBX Animations não lido (%s); usei '%s'"
+                        % (info.get("rig_motivo") or "?", info["rig"]))
         if validation["rodou"] and not validation["passou"]:
             self.report({'WARNING'}, "Enviando, mas a dança reprovou na validação do Roblox")
+        return {'FINISHED'}
+
+
+class ARMFLIP_OT_use_sent_name(bpy.types.Operator):
+    bl_idname = "armflip.use_sent_name"
+    bl_label = "Usar o nome já enviado"
+    bl_description = ("Põe no campo Dança o nome com que este arquivo já foi enviado, "
+                      "para o reenvio atualizar aquela em vez de criar outra")
+    bl_options = {'INTERNAL'}
+
+    name: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        if not self.name:
+            return {'CANCELLED'}
+        context.scene.armflip_dlv.dance_name = self.name
         return {'FINISHED'}
 
 
@@ -2304,9 +2681,35 @@ def _draw_delivery(layout, context):
     origem = "campo acima" if _safe_name(dlv.dance_name) else "nome do arquivo"
     box.label(text="Vai como: %s  (%s)" % (final or "(sem nome)", origem))
 
-    row = box.row()
-    row.scale_y = 1.4
-    row.operator(ARMFLIP_OT_deliver.bl_idname, icon='URL')
+    # já enviada: o botão grande fica apagado e reenviar pede confirmação
+    person = _safe_name(prefs.entregador)
+    blend = bpy.data.filepath
+    ja = _sent_state(person, final, blend) if final else None
+    # o timer (_sent_tick) confere no servidor a dança que está aparecendo aqui
+    _sent["want"] = (_sent_key(person, final, blend), prefs.endereco, time.time()) \
+        if (person and final) else None
+    if ja and _dlv["state"] != "SENDING":
+        quando = _fmt_when(ja.get("quando", ""))
+        em = (" em %s" % quando) if quando else ""
+        aviso = box.column(align=True)
+        if ja["mesmo_nome"]:
+            aviso.label(text="Já enviada%s" % em, icon='CHECKMARK')
+            aviso.label(text="Chegou: não precisa enviar de novo")
+        else:
+            aviso.alert = True
+            aviso.label(text="Este arquivo já foi enviado%s" % em, icon='ERROR')
+            aviso.label(text="com o nome: %s" % ja["danca"][:60])
+            aviso.operator(ARMFLIP_OT_use_sent_name.bl_idname, icon='PASTEDOWN').name = ja["danca"]
+        row = box.row()
+        row.scale_y = 1.4
+        row.enabled = False
+        row.operator(ARMFLIP_OT_deliver.bl_idname, text="Já enviada", icon='CHECKMARK')
+        box.operator(ARMFLIP_OT_deliver.bl_idname, icon='FILE_REFRESH',
+                     text="Reenviar para atualizar" if ja["mesmo_nome"] else "Enviar com o nome novo")
+    else:
+        row = box.row()
+        row.scale_y = 1.4
+        row.operator(ARMFLIP_OT_deliver.bl_idname, icon='URL')
 
     state = _dlv["state"]
     if _dlv["msg"]:
@@ -2317,7 +2720,7 @@ def _draw_delivery(layout, context):
 
 
 classes = (ARMFLIP_ValRow, ARMFLIP_ValSettings,
-           ARMFLIP_Prefs, ARMFLIP_Delivery, ARMFLIP_OT_deliver,
+           ARMFLIP_Prefs, ARMFLIP_Delivery, ARMFLIP_OT_deliver, ARMFLIP_OT_use_sent_name,
            ARMFLIP_OT_update_check, ARMFLIP_OT_update_install, ARMFLIP_OT_update_reload,
            ARMFLIP_OT_flip_reset, ARMFLIP_OT_aimspace,
            ARMFLIP_OT_delete_source, ARMFLIP_OT_elbow_x,
@@ -2333,10 +2736,11 @@ def register():
     bpy.types.Scene.armflip_dlv = bpy.props.PointerProperty(type=ARMFLIP_Delivery)
     if not bpy.app.background:
         bpy.app.timers.register(_startup_check, first_interval=3.0)
+        bpy.app.timers.register(_sent_tick, first_interval=2.0, persistent=True)
 
 
 def unregister():
-    for fn in (_startup_check, _watch_state, _watch_delivery):
+    for fn in (_startup_check, _watch_state, _watch_delivery, _sent_tick):
         if bpy.app.timers.is_registered(fn):
             bpy.app.timers.unregister(fn)
     del bpy.types.Scene.armflip_dlv
